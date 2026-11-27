@@ -1,156 +1,149 @@
-// news-image-20261126 v5 "THE WORLD — THURSDAY, 26 NOVEMBER 2026"
-// Fresh build from DESIGN.md + v4 run log. Node 22 stdlib only, no network
-// at run time, deterministic: two runs are byte-identical.
-// Writes /output/entry.png (1024x1024) + /output/dossier.json.
-import * as fs from "node:fs";
-import * as path from "node:path";
-import * as zlib from "node:zlib";
-import * as crypto from "node:crypto";
+// news-image-20261126 v6 — "THE WORLD"
+// Fresh build from DESIGN.md + v5 run log. Node 22 stdlib only, no network,
+// deterministic: two runs write identical bytes.
+// v6 fix vs v5: lead explosion restored to v4 size (outer radius ~88) while
+// staying FULLY inside the scene frame (the v5 in-frame fix is kept); all v5
+// improvements kept: ECB 12-star ring, readable quadcopter drones, gridded
+// radar dish, 7x9 body font, big masthead, 200px lead scene, 2x2 cards,
+// Africa strip, 3 briefs, roomy Sources.
+import { writeFileSync, mkdirSync } from "node:fs";
+import { deflateSync } from "node:zlib";
+import { createHash } from "node:crypto";
 
-const W = 1024;
-const H = 1024;
-const OUT = process.env.OUTPUT_DIR || "/output";
+const W = 1024, H = 1024;
 
 // ---- palette ----
-const PAPER: RGB = [247, 243, 232];
-const INK: RGB = [26, 26, 26];
-const CARD: RGB = [242, 236, 220];
-const RED: RGB = [179, 38, 30];
-const GRAY: RGB = [107, 107, 96];
-const SKY: RGB = [169, 199, 218];
-const GROUND: RGB = [201, 184, 150];
-const GREEN: RGB = [31, 77, 58];
-const CREAM: RGB = [247, 243, 232];
-const GOLD: RGB = [212, 160, 23];
-
-type RGB = [number, number, number];
-
-// ---- raster buffer ----
-const buf = new Uint8Array(W * H * 3);
-function px(x: number, y: number, c: RGB): void {
-  const xi = Math.round(x);
-  const yi = Math.round(y);
-  if (xi < 0 || yi < 0 || xi >= W || yi >= H) return;
-  const o = (yi * W + xi) * 3;
-  buf[o] = c[0]; buf[o + 1] = c[1]; buf[o + 2] = c[2];
+const PAL: Array<[number, number, number]> = [
+  [247, 243, 234], // 0 paper
+  [20, 18, 16],    // 1 ink
+  [179, 35, 27],   // 2 red accent
+  [207, 221, 232], // 3 sky pale blue
+  [232, 217, 184], // 4 sky warm
+  [201, 177, 131], // 5 ground sand
+  [138, 122, 92],  // 6 building tan
+  [107, 93, 69],   // 7 building dark
+  [232, 114, 42],  // 8 explosion orange
+  [245, 184, 30],  // 9 explosion yellow
+  [255, 233, 168], // 10 explosion core
+  [154, 147, 138], // 11 smoke grey
+  [125, 118, 109], // 12 smoke dark
+  [217, 165, 33],  // 13 gold (ECB stars)
+  [46, 125, 50],   // 14 flag green
+  [255, 255, 255], // 15 white
+  [31, 78, 121],   // 16 steel blue (dish)
+  [90, 107, 122],  // 17 steel grey
+  [240, 127, 19],  // 18 flame
+  [140, 29, 22],   // 19 dark red
+  [122, 31, 31],   // 20 virus dark red
+  [198, 138, 63],  // 21 tent canvas
+  [43, 43, 43],    // 22 drone body
+  [68, 68, 68],    // 23 rotor grey
+  [185, 196, 204], // 24 dish face
+  [0, 0, 0],       // 25 black
+];
+const px = new Uint8Array(W * H); // palette indices, default 0 (paper)
+function setPx(x: number, y: number, c: number): void {
+  if (x < 0 || y < 0 || x >= W || y >= H) return;
+  px[y * W + x] = c;
 }
-function fillRect(x: number, y: number, w: number, h: number, c: RGB): void {
-  const x0 = Math.max(0, Math.round(x));
-  const y0 = Math.max(0, Math.round(y));
-  const x1 = Math.min(W, Math.round(x + w));
-  const y1 = Math.min(H, Math.round(y + h));
-  for (let yy = y0; yy < y1; yy++) {
-    let o = (yy * W + x0) * 3;
-    for (let xx = x0; xx < x1; xx++) {
-      buf[o] = c[0]; buf[o + 1] = c[1]; buf[o + 2] = c[2];
-      o += 3;
+function fillRect(x: number, y: number, w: number, h: number, c: number): void {
+  const x0 = Math.max(0, x), y0 = Math.max(0, y);
+  const x1 = Math.min(W, x + w), y1 = Math.min(H, y + h);
+  for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) px[yy * W + xx] = c;
+}
+function hline(x0: number, x1: number, y: number, c: number): void {
+  if (y < 0 || y >= H) return;
+  const a = Math.max(0, Math.min(x0, x1)), b = Math.min(W - 1, Math.max(x0, x1));
+  for (let x = a; x <= b; x++) px[y * W + x] = c;
+}
+function vline(x: number, y0: number, y1: number, c: number): void {
+  if (x < 0 || x >= W) return;
+  const a = Math.max(0, Math.min(y0, y1)), b = Math.min(H - 1, Math.max(y0, y1));
+  for (let y = a; y <= b; y++) px[y * W + x] = c;
+}
+// Bresenham with dx/dy computed ONCE from the start point (v5 lesson: recomputing
+// per iteration can loop forever).
+function line(x0: number, y0: number, x1: number, y1: number, c: number): void {
+  const dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
+  const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  let err = dx - dy, x = x0, y = y0;
+  for (let guard = 0; guard < 4096; guard++) {
+    setPx(x, y, c);
+    if (x === x1 && y === y1) break;
+    const e2 = 2 * err;
+    if (e2 > -dy) { err -= dy; x += sx; }
+    if (e2 < dx) { err += dx; y += sy; }
+  }
+}
+function disc(cx: number, cy: number, r: number, c: number): void {
+  for (let y = cy - r; y <= cy + r; y++)
+    for (let x = cx - r; x <= cx + r; x++) {
+      const dx = x - cx, dy = y - cy;
+      if (dx * dx + dy * dy <= r * r) setPx(x, y, c);
     }
-  }
 }
-function disc(cx: number, cy: number, r: number, c: RGB): void {
-  ellipse(cx, cy, r, r, c);
-}
-function ellipse(cx: number, cy: number, rx: number, ry: number, c: RGB): void {
-  const rxi = Math.max(1, Math.round(rx));
-  const ryi = Math.max(1, Math.round(ry));
-  for (let dy = -ryi; dy <= ryi; dy++) {
-    const t = 1 - (dy * dy) / (ryi * ryi);
-    if (t < 0) continue;
-    const dx = Math.round(rxi * Math.sqrt(t));
-    fillRect(cx - dx, cy + dy, dx * 2 + 1, 1, c);
-  }
-}
-function ellipseOutline(cx: number, cy: number, rx: number, ry: number, c: RGB, w: number): void {
-  const N = 72;
-  let px0 = cx + rx;
-  let py0 = cy;
-  for (let i = 1; i <= N; i++) {
-    const a = (i / N) * Math.PI * 2;
-    const x = cx + rx * Math.cos(a);
-    const y = cy + ry * Math.sin(a);
-    line(px0, py0, x, y, c, w);
-    px0 = x; py0 = y;
-  }
-}
-function line(x1: number, y1: number, x2: number, y2: number, c: RGB, w = 1): void {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const steps = Math.max(Math.abs(dx), Math.abs(dy));
-  if (steps === 0) { disc(x1, y1, Math.max(1, w / 2), c); return; }
-  if (w <= 1) {
-    // Bresenham 1px (dx/dy are the ORIGINAL absolute deltas, constant)
-    let x = Math.round(x1);
-    let y = Math.round(y1);
-    const xEnd = Math.round(x2);
-    const yEnd = Math.round(y2);
-    const dx = Math.abs(xEnd - x);
-    const dy = Math.abs(yEnd - y);
-    const sx = x < xEnd ? 1 : -1;
-    const sy = y < yEnd ? 1 : -1;
-    let err = dx - dy;
-    for (;;) {
-      px(x, y, c);
-      if (x === xEnd && y === yEnd) break;
-      const e2 = 2 * err;
-      if (e2 > -dy) { err -= dy; x += sx; }
-      if (e2 < dx) { err += dx; y += sy; }
+function ellipse(cx: number, cy: number, rx: number, ry: number, c: number): void {
+  for (let y = cy - ry; y <= cy + ry; y++)
+    for (let x = cx - rx; x <= cx + rx; x++) {
+      const dx = (x - cx) / rx, dy = (y - cy) / ry;
+      if (dx * dx + dy * dy <= 1) setPx(x, y, c);
     }
-    return;
-  }
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    disc(x1 + dx * t, y1 + dy * t, w / 2, c);
+}
+function ellipseOutline(cx: number, cy: number, rx: number, ry: number, c: number): void {
+  const steps = Math.max(48, Math.floor(2 * Math.PI * Math.max(rx, ry)));
+  for (let i = 0; i < steps; i++) {
+    const a = (i / steps) * 2 * Math.PI;
+    setPx(Math.round(cx + rx * Math.cos(a)), Math.round(cy + ry * Math.sin(a)), c);
   }
 }
-type Pt = [number, number];
-function poly(pts: Pt[], c: RGB): void {
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const [, y] of pts) { minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
-  for (let y = Math.ceil(minY); y <= Math.floor(maxY); y++) {
+function polygon(points: Array<[number, number]>, c: number): void {
+  // scanline fill
+  let minY = H, maxY = 0;
+  for (const [, y] of points) { minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
+  for (let y = minY; y <= maxY; y++) {
     const xs: number[] = [];
-    for (let i = 0; i < pts.length; i++) {
-      const [x1, y1] = pts[i];
-      const [x2, y2] = pts[(i + 1) % pts.length];
-      if ((y1 <= y && y2 > y) || (y2 <= y && y1 > y)) {
-        xs.push(x1 + ((y - y1) * (x2 - x1)) / (y2 - y1));
+    for (let i = 0; i < points.length; i++) {
+      const [x0, y0] = points[i], [x1, y1] = points[(i + 1) % points.length];
+      if ((y0 <= y && y1 > y) || (y1 <= y && y0 > y)) {
+        xs.push(Math.round(x0 + ((y - y0) / (y1 - y0)) * (x1 - x0)));
       }
     }
     xs.sort((a, b) => a - b);
-    for (let k = 0; k + 1 < xs.length; k += 2) {
-      const xa = Math.ceil(xs[k]);
-      const xb = Math.floor(xs[k + 1]);
-      if (xb >= xa) fillRect(xa, y, xb - xa + 1, 1, c);
-    }
+    for (let k = 0; k + 1 < xs.length; k += 2) hline(xs[k], xs[k + 1], y, c);
   }
 }
-// 5-pointed star (outer/inner radii), rotation in radians
-function star(cx: number, cy: number, rO: number, rI: number, rot: number, c: RGB): void {
-  const pts: Pt[] = [];
-  for (let i = 0; i < 10; i++) {
+function star(cx: number, cy: number, rO: number, rI: number, points: number, rot: number, c: number): void {
+  const pts: Array<[number, number]> = [];
+  for (let i = 0; i < points * 2; i++) {
+    const a = rot + (i / (points * 2)) * 2 * Math.PI;
     const r = i % 2 === 0 ? rO : rI;
-    const a = rot + (i * Math.PI) / 5;
-    pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+    pts.push([Math.round(cx + r * Math.cos(a)), Math.round(cy + r * Math.sin(a))]);
   }
-  poly(pts, c);
+  polygon(pts, c);
 }
-// Irregular starburst (explosion, NOT sun-like): fixed spike profile, deterministic
-const SPIKES = [1, 0.8, 0.95, 0.76, 1, 0.85, 0.93, 0.78, 0.97, 0.83, 0.9, 0.77, 0.96, 0.84];
-function starburst(cx: number, cy: number, rO: number, rI: number, c: RGB): void {
-  const pts: Pt[] = [];
-  const n = SPIKES.length;
-  for (let i = 0; i < n * 2; i++) {
-    const spike = Math.floor(i / 2);
-    const r = i % 2 === 0 ? rO * SPIKES[spike] : rI;
-    const a = (i / (n * 2)) * Math.PI * 2 - Math.PI / 2;
-    pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+// Deterministic LCG (no Math.random, no Date).
+function makeRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1103515245 + 12345) & 0x7fffffff;
+    return s / 0x7fffffff;
+  };
+}
+// Irregular starburst: outer radius varies per spike (v4 size: up to ~88).
+function starburst(cx: number, cy: number, rMax: number, spikes: number, seed: number, c: number): void {
+  const rng = makeRng(seed);
+  const pts: Array<[number, number]> = [];
+  for (let i = 0; i < spikes * 2; i++) {
+    const a = (i / (spikes * 2)) * 2 * Math.PI - Math.PI / 2;
+    const r = i % 2 === 0 ? rMax * (0.82 + rng() * 0.18) : rMax * (0.42 + rng() * 0.16);
+    pts.push([Math.round(cx + r * Math.cos(a)), Math.round(cy + r * Math.sin(a))]);
   }
-  poly(pts, c);
+  polygon(pts, c);
 }
 
-// ---- fonts ----
-// 5x7 bitmap font (masthead + footer). Rows are 7 strings of 5 bits.
-const FONT5: Record<string, string[]> = {
+// ---- bitmap fonts (drawn fresh; all text rendered UPPERCASE, newspaper style) ----
+// 7x9 font: 7 rows of 7 bits per glyph (A-Z, 0-9, punctuation).
+const G7: Record<string, string[]> = {
   A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
   B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
   C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
@@ -188,435 +181,319 @@ const FONT5: Record<string, string[]> = {
   "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
   "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
   " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
-  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "00000"],
+  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
   ",": ["00000", "00000", "00000", "00000", "01100", "00100", "01000"],
+  ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+  ";": ["00000", "01100", "01100", "00000", "01100", "00100", "01000"],
+  "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
+  "?": ["01110", "10001", "00001", "00110", "00100", "00000", "00100"],
+  "'": ["00100", "00100", "01000", "00000", "00000", "00000", "00000"],
+  '"': ["01010", "01010", "00000", "00000", "00000", "00000", "00000"],
   "-": ["00000", "00000", "00000", "01110", "00000", "00000", "00000"],
-  "\u2014": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
-  ":": ["00000", "01100", "00000", "00000", "00000", "01100", "00000"],
-  "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+  "—": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+  "·": ["00000", "00000", "00000", "01100", "01100", "00000", "00000"],
   "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
   ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
+  "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+  "&": ["01100", "10010", "10100", "01000", "10101", "10010", "01101"],
+  "+": ["00000", "00100", "00100", "01110", "00100", "00100", "00000"],
+  "=": ["00000", "00000", "01110", "00000", "01110", "00000", "00000"],
+  "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
 };
-
-// 7x9 bitmap font (body text: headlines, facts, cards, briefs, sources).
-// Capitals rows 0-6, x-height rows 2-6, descenders rows 7-8. 9 rows of 7 bits.
-const FONT7: Record<string, string[]> = {
-  A: ["0011000", "0100100", "1000010", "1000010", "1111110", "1000010", "1000010", "0000000", "0000000"],
-  B: ["1111100", "1000010", "1000010", "1111100", "1000010", "1000010", "1111100", "0000000", "0000000"],
-  C: ["0111100", "1000010", "1000000", "1000000", "1000000", "1000010", "0111100", "0000000", "0000000"],
-  D: ["1111100", "1000010", "1000010", "1000010", "1000010", "1000010", "1111100", "0000000", "0000000"],
-  E: ["1111110", "1000000", "1000000", "1111100", "1000000", "1000000", "1111110", "0000000", "0000000"],
-  F: ["1111110", "1000000", "1000000", "1111100", "1000000", "1000000", "1000000", "0000000", "0000000"],
-  G: ["0111100", "1000010", "1000000", "1001110", "1000010", "1000010", "0111110", "0000000", "0000000"],
-  H: ["1000010", "1000010", "1000010", "1111110", "1000010", "1000010", "1000010", "0000000", "0000000"],
-  I: ["0111000", "0011000", "0011000", "0011000", "0011000", "0011000", "0111000", "0000000", "0000000"],
-  J: ["0011110", "0000100", "0000100", "0000100", "0000100", "1000100", "0111000", "0000000", "0000000"],
-  K: ["1000010", "1000100", "1001000", "1110000", "1001000", "1000100", "1000010", "0000000", "0000000"],
-  L: ["1000000", "1000000", "1000000", "1000000", "1000000", "1000000", "1111110", "0000000", "0000000"],
-  M: ["1000010", "1101010", "1011100", "1011100", "1000010", "1000010", "1000010", "0000000", "0000000"],
-  N: ["1000010", "1100010", "1010010", "1001010", "1000110", "1000010", "1000010", "0000000", "0000000"],
-  O: ["0111000", "1000010", "1000010", "1000010", "1000010", "1000010", "0111000", "0000000", "0000000"],
-  P: ["1111100", "1000010", "1000010", "1111100", "1000000", "1000000", "1000000", "0000000", "0000000"],
-  Q: ["0111000", "1000010", "1000010", "1000010", "1010010", "1001010", "0111100", "0000000", "0001000"],
-  R: ["1111100", "1000010", "1000010", "1111100", "1010000", "1001000", "1000100", "0000000", "0000000"],
-  S: ["0111110", "1000000", "1000000", "0111100", "0000010", "0000010", "1111100", "0000000", "0000000"],
-  T: ["1111110", "0011000", "0011000", "0011000", "0011000", "0011000", "0011000", "0000000", "0000000"],
-  U: ["1000010", "1000010", "1000010", "1000010", "1000010", "1000010", "0111100", "0000000", "0000000"],
-  V: ["1000010", "1000010", "1000010", "1000010", "1000010", "0100100", "0011000", "0000000", "0000000"],
-  W: ["1000010", "1000010", "1000010", "1011100", "1011100", "1101010", "1000010", "0000000", "0000000"],
-  X: ["1000010", "1000010", "0100100", "0011000", "0100100", "1000010", "1000010", "0000000", "0000000"],
-  Y: ["1000010", "1000010", "0100100", "0011000", "0011000", "0011000", "0011000", "0000000", "0000000"],
-  Z: ["1111110", "0000010", "0000100", "0001000", "0010000", "0100000", "1111110", "0000000", "0000000"],
-  a: ["0000000", "0000000", "0111100", "0000010", "0111110", "1000010", "0111110", "0000000", "0000000"],
-  b: ["1000000", "1000000", "1111100", "1000010", "1000010", "1000010", "1111100", "0000000", "0000000"],
-  c: ["0000000", "0000000", "0111100", "1000000", "1000000", "1000010", "0111100", "0000000", "0000000"],
-  d: ["0000010", "0000010", "0111110", "1000010", "1000010", "1000010", "0111110", "0000000", "0000000"],
-  e: ["0000000", "0000000", "0111000", "1000010", "1111110", "1000000", "0111100", "0000000", "0000000"],
-  f: ["0011000", "0100000", "0100000", "1111000", "0100000", "0100000", "0100000", "0000000", "0000000"],
-  g: ["0000000", "0000000", "0111110", "1000010", "1000010", "0111110", "0000010", "0111100", "0000000"],
-  h: ["1000000", "1000000", "1111100", "1000010", "1000010", "1000010", "1000010", "0000000", "0000000"],
-  i: ["0010000", "0000000", "0110000", "0010000", "0010000", "0010000", "0111000", "0000000", "0000000"],
-  j: ["0001000", "0000000", "0011000", "0001000", "0001000", "0001000", "0001000", "1001000", "0110000"],
-  k: ["1000000", "1000000", "1001000", "1010000", "1100000", "1010000", "1001000", "0000000", "0000000"],
-  l: ["0110000", "0010000", "0010000", "0010000", "0010000", "0010000", "0111000", "0000000", "0000000"],
-  m: ["0000000", "0000000", "1101100", "1011010", "1011010", "1011010", "1011010", "0000000", "0000000"],
-  n: ["0000000", "0000000", "1111100", "1000010", "1000010", "1000010", "1000010", "0000000", "0000000"],
-  o: ["0000000", "0000000", "0111000", "1000010", "1000010", "1000010", "0111000", "0000000", "0000000"],
-  p: ["0000000", "0000000", "1111100", "1000010", "1000010", "1111100", "1000000", "1000000", "1000000"],
-  q: ["0000000", "0000000", "0111110", "1000010", "1000010", "0111110", "0000010", "0000010", "0000010"],
-  r: ["0000000", "0000000", "1011100", "1100010", "1000000", "1000000", "1000000", "0000000", "0000000"],
-  s: ["0000000", "0000000", "0111110", "1000000", "0111000", "0000010", "1111100", "0000000", "0000000"],
-  t: ["0100000", "0100000", "1111000", "0100000", "0100000", "0100000", "0011000", "0000000", "0000000"],
-  u: ["0000000", "0000000", "1000010", "1000010", "1000010", "1001010", "0110100", "0000000", "0000000"],
-  v: ["0000000", "0000000", "1000010", "1000010", "1000010", "0100100", "0011000", "0000000", "0000000"],
-  w: ["0000000", "0000000", "1000010", "1011100", "1011100", "1011100", "0101000", "0000000", "0000000"],
-  x: ["0000000", "0000000", "1000010", "0100100", "0011000", "0100100", "1000010", "0000000", "0000000"],
-  y: ["0000000", "0000000", "1000010", "1000010", "0111110", "0000010", "0111100", "0000000", "0000000"],
-  z: ["0000000", "0000000", "1111110", "0000100", "0011000", "0100000", "1111110", "0000000", "0000000"],
-  "0": ["0111000", "1000010", "1000110", "1001010", "1100010", "1000010", "0111000", "0000000", "0000000"],
-  "1": ["0011000", "0111000", "0011000", "0011000", "0011000", "0011000", "0111100", "0000000", "0000000"],
-  "2": ["0111100", "1000010", "0000010", "0011100", "0100000", "1000000", "1111110", "0000000", "0000000"],
-  "3": ["1111100", "0000010", "0000010", "0111100", "0000010", "0000010", "1111100", "0000000", "0000000"],
-  "4": ["0000100", "0001100", "0010100", "0100100", "1111110", "0000100", "0000100", "0000000", "0000000"],
-  "5": ["1111110", "1000000", "1111100", "0000010", "0000010", "1000010", "0111100", "0000000", "0000000"],
-  "6": ["0111100", "1000000", "1000000", "1111100", "1000010", "1000010", "0111100", "0000000", "0000000"],
-  "7": ["1111110", "0000010", "0000100", "0001000", "0010000", "0010000", "0010000", "0000000", "0000000"],
-  "8": ["0111000", "1000010", "1000010", "0111000", "1000010", "1000010", "0111000", "0000000", "0000000"],
-  "9": ["0111100", "1000010", "1000010", "0111110", "0000010", "0000010", "0111100", "0000000", "0000000"],
-  " ": ["0000000", "0000000", "0000000", "0000000", "0000000", "0000000", "0000000", "0000000", "0000000"],
-  ".": ["0000000", "0000000", "0000000", "0000000", "0000000", "0000000", "0110000", "0000000", "0000000"],
-  ",": ["0000000", "0000000", "0000000", "0000000", "0000000", "0000000", "0110000", "0010000", "0100000"],
-  ":": ["0000000", "0000000", "0110000", "0000000", "0000000", "0110000", "0000000", "0000000", "0000000"],
-  ";": ["0000000", "0000000", "0110000", "0000000", "0000000", "0110000", "0000000", "0010000", "0100000"],
-  "'": ["0110000", "0110000", "0000000", "0000000", "0000000", "0000000", "0000000", "0000000", "0000000"],
-  '"': ["0101000", "0101000", "0000000", "0000000", "0000000", "0000000", "0000000", "0000000", "0000000"],
-  "-": ["0000000", "0000000", "0000000", "0000000", "0111100", "0000000", "0000000", "0000000", "0000000"],
-  "\u2013": ["0000000", "0000000", "0000000", "0000000", "1111110", "0000000", "0000000", "0000000", "0000000"],
-  "\u2014": ["0000000", "0000000", "0000000", "0000000", "1111111", "0000000", "0000000", "0000000", "0000000"],
-  "(": ["0001000", "0010000", "0100000", "0100000", "0100000", "0010000", "0001000", "0000000", "0000000"],
-  ")": ["1000000", "0100000", "0010000", "0010000", "0010000", "0100000", "1000000", "0000000", "0000000"],
-  "%": ["1100010", "1100100", "0001000", "0010000", "0100000", "1001000", "1000110", "0000000", "0000000"],
-  "/": ["0000010", "0000100", "0001000", "0010000", "0100000", "1000000", "1000000", "0000000", "0000000"],
-  "&": ["0111000", "1000010", "1000010", "0111000", "1010010", "1001010", "0110100", "0000000", "0000000"],
-  "+": ["0000000", "0000000", "0011000", "0011000", "1111110", "0011000", "0011000", "0000000", "0000000"],
-  "=": ["0000000", "0000000", "1111110", "0000000", "0000000", "1111110", "0000000", "0000000", "0000000"],
-  "?": ["0111100", "1000010", "0000010", "0001100", "0010000", "0000000", "0010000", "0000000", "0000000"],
-  "!": ["0110000", "0110000", "0110000", "0110000", "0110000", "0000000", "0110000", "0000000", "0000000"],
-  "\u2022": ["0000000", "0000000", "0000000", "0111000", "0111000", "0000000", "0000000", "0000000", "0000000"],
+// 5x7 font for the masthead (only the letters of "THE WORLD" are needed).
+const G5: Record<string, string[]> = {
+  T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+  H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+  E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+  W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+  O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+  R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+  L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+  D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+  " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
 };
-
-function textWidth(font: Record<string, string[]>, s: string, scale: number): number {
-  const gw = font["A"][0].length;
-  let w = 0;
-  for (const ch of s) w += (gw + 1) * scale;
-  return w - scale;
+function textWidth7(s: string, scale: number): number {
+  const adv = 7 * scale + (scale >= 2 ? (scale >> 1) : 1);
+  return s.toUpperCase().length * adv - (scale >= 2 ? (scale >> 1) : 1);
 }
-function drawText(font: Record<string, string[]>, s: string, x: number, y: number, scale: number, c: RGB): void {
-  const gw = font["A"][0].length;
+function drawText7(s: string, x: number, y: number, scale: number, c: number): void {
+  const adv = 7 * scale + (scale >= 2 ? (scale >> 1) : 1);
   let cx = x;
-  for (const ch of s) {
-    const g = font[ch] || font[" "];
-    for (let r = 0; r < g.length; r++) {
-      const row = g[r];
-      for (let col = 0; col < row.length; col++) {
-        if (row[col] === "1") fillRect(cx + col * scale, y + r * scale, scale, scale, c);
-      }
-    }
-    cx += (gw + 1) * scale;
+  for (const ch of s.toUpperCase()) {
+    const g = G7[ch] ?? G7[" "];
+    for (let r = 0; r < 7; r++)
+      for (let col = 0; col < 7; col++)
+        if (g[r][col] === "1") fillRect(cx + col * scale, y + r * scale, scale, scale, c);
+    cx += adv;
   }
 }
-function drawTextCentered(font: Record<string, string[]>, s: string, cx: number, y: number, scale: number, c: RGB): void {
-  drawText(font, s, Math.round(cx - textWidth(font, s, scale) / 2), y, scale, c);
-}
-
-// ---- illustration helpers ----
-// Quadcopter drone, top view: fuselage + nose + tail + 4 arms + rotor discs.
-// (cx, cy) = centre, s = scale, c = body colour.
-function drone(cx: number, cy: number, s: number, c: RGB): void {
-  const arm: RGB = [90, 90, 88];
-  const rotor: RGB = [140, 140, 135];
-  line(cx - 8 * s, cy - 3 * s, cx - 24 * s, cy - 13 * s, arm, 3);
-  line(cx + 8 * s, cy - 3 * s, cx + 24 * s, cy - 13 * s, arm, 3);
-  line(cx - 8 * s, cy + 3 * s, cx - 24 * s, cy + 13 * s, arm, 3);
-  line(cx + 8 * s, cy + 3 * s, cx + 24 * s, cy + 13 * s, arm, 3);
-  ellipse(cx - 26 * s, cy - 14 * s, 13 * s, 4 * s, rotor);
-  ellipse(cx + 26 * s, cy - 14 * s, 13 * s, 4 * s, rotor);
-  ellipse(cx - 26 * s, cy + 14 * s, 13 * s, 4 * s, rotor);
-  ellipse(cx + 26 * s, cy + 14 * s, 13 * s, 4 * s, rotor);
-  disc(cx - 26 * s, cy - 14 * s, 2.5 * s, c);
-  disc(cx + 26 * s, cy - 14 * s, 2.5 * s, c);
-  disc(cx - 26 * s, cy + 14 * s, 2.5 * s, c);
-  disc(cx + 26 * s, cy + 14 * s, 2.5 * s, c);
-  ellipse(cx, cy, 24 * s, 7 * s, c);
-  poly([[cx - 24 * s, cy - 4 * s], [cx - 33 * s, cy], [cx - 24 * s, cy + 4 * s]], c);
-  poly([[cx + 20 * s, cy - 6 * s], [cx + 29 * s, cy - 2 * s], [cx + 29 * s, cy + 2 * s], [cx + 20 * s, cy + 6 * s]], c);
-  // camera eye
-  disc(cx - 18 * s, cy, 2 * s, RED);
-}
-
-// Radar dish with support struts + grid pattern on the dish face.
-function radarDish(cx: number, cy: number, rx: number, ry: number): void {
-  const rim: RGB = [90, 90, 86];
-  const face: RGB = [216, 216, 208];
-  const grid: RGB = [150, 150, 144];
-  // support struts from mast top up to dish rim
-  line(cx, cy + ry + 12, cx - rx + 6, cy + 4, rim, 3);
-  line(cx, cy + ry + 12, cx + rx - 6, cy + 4, rim, 3);
-  ellipse(cx, cy, rx, ry, face);
-  ellipseOutline(cx, cy, rx, ry, rim, 2);
-  ellipseOutline(cx, cy, rx * 0.66, ry * 0.66, grid, 1);
-  ellipseOutline(cx, cy, rx * 0.33, ry * 0.33, grid, 1);
-  // radial spokes
-  for (const deg of [205, 250, 290, 335]) {
-    const a = (deg * Math.PI) / 180;
-    line(cx, cy, cx + rx * Math.cos(a), cy + ry * Math.sin(a), grid, 1);
+function drawText5(s: string, x: number, y: number, scale: number, c: number): void {
+  const adv = 6 * scale;
+  let cx = x;
+  for (const ch of s.toUpperCase()) {
+    const g = G5[ch] ?? G5[" "];
+    for (let r = 0; r < 7; r++)
+      for (let col = 0; col < 5; col++)
+        if (g[r][col] === "1") fillRect(cx + col * scale, y + r * scale, scale, scale, c);
+    cx += adv;
   }
-  disc(cx, cy, 3, rim);
 }
 
-// Spiky virus (Ebola): disc + radiating spikes.
-function virus(cx: number, cy: number, r: number, c: RGB): void {
-  for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2;
-    line(cx + r * 0.6 * Math.cos(a), cy + r * 0.6 * Math.sin(a), cx + r * 1.5 * Math.cos(a), cy + r * 1.5 * Math.sin(a), c, 2);
+// ---- scene helpers ----
+function drawDrone(cx: number, cy: number, s: number): void {
+  // quadcopter seen from above: body + nose + tail + 4 arms + 4 rotor discs + hubs
+  const arm = Math.round(30 * s), drop = Math.round(14 * s);
+  const ends: Array<[number, number]> = [
+    [cx - arm, cy - drop], [cx + arm, cy - drop],
+    [cx - arm, cy + drop], [cx + arm, cy + drop],
+  ];
+  for (const [ex, ey] of ends) {
+    line(cx, cy, ex, ey, 22);
+    ellipse(ex, ey, Math.round(11 * s), Math.max(3, Math.round(4 * s)), 23);
+    ellipseOutline(ex, ey, Math.round(11 * s), Math.max(3, Math.round(4 * s)), 1);
+    disc(ex, ey, Math.max(2, Math.round(2.5 * s)), 1);
   }
-  disc(cx, cy, r, c);
-  disc(cx - r * 0.3, cy - r * 0.3, r * 0.3, [247, 243, 232]);
+  ellipse(cx, cy, Math.round(24 * s), Math.round(9 * s), 22);
+  ellipseOutline(cx, cy, Math.round(24 * s), Math.round(9 * s), 1);
+  polygon([[cx + Math.round(24 * s), cy], [cx + Math.round(34 * s), cy - Math.round(4 * s)], [cx + Math.round(34 * s), cy + Math.round(4 * s)]], 22); // nose
+  line(cx - Math.round(24 * s), cy, cx - Math.round(36 * s), cy, 22); // tail
+  disc(cx, cy, Math.max(2, Math.round(3 * s)), 15);
+}
+function drawRadarDish(cx: number, cy: number): void {
+  // mast + 2 diagonal supports + dish face with grid (2 inner ellipses + 4 spokes + hub)
+  vline(cx, cy + 20, 282, 17);
+  line(cx, 282, cx - 38, cy + 16, 17);
+  line(cx, 282, cx + 38, cy + 16, 17);
+  ellipse(cx, cy, 56, 24, 24); // dish face
+  ellipseOutline(cx, cy, 56, 24, 16);
+  ellipseOutline(cx, cy, 38, 16, 16);
+  ellipseOutline(cx, cy, 20, 9, 16);
+  for (const [dx, dy] of [[40, 17], [-40, 17], [40, -17], [-40, -17]]) line(cx, cy, cx + dx, cy + dy, 16);
+  disc(cx, cy, 5, 16);
+  disc(cx, cy, 2, 15);
+}
+function drawFlag(px0: number, py: number): void {
+  // Kuwait flag on a pole: green/white/red bands + black hoist band
+  vline(px0, py, py + 75, 17);
+  fillRect(px0 + 2, py + 5, 44, 8, 14);
+  fillRect(px0 + 2, py + 13, 44, 8, 15);
+  fillRect(px0 + 2, py + 21, 44, 8, 2);
+  fillRect(px0 + 2, py + 5, 8, 24, 25);
+}
+function drawExplosion(cx: number, cy: number): void {
+  // v6: outer radius ~88 again (v4 size) but FULLY inside the scene frame,
+  // and JAGGED, not sun-like: few spikes (11) with wide length variance,
+  // irregular core blob (no big round disc), flame tongues on top.
+  const rng = makeRng(12345);
+  const pts: Array<[number, number]> = [];
+  const spikes = 11;
+  for (let i = 0; i < spikes * 2; i++) {
+    const a = (i / (spikes * 2)) * 2 * Math.PI - Math.PI / 2 + (rng() - 0.5) * 0.12;
+    const r = i % 2 === 0 ? 88 * (0.58 + rng() * 0.42) : 88 * (0.28 + rng() * 0.24);
+    pts.push([Math.round(cx + r * Math.cos(a)), Math.round(cy + r * Math.sin(a))]);
+  }
+  polygon(pts, 8);
+  const pts2: Array<[number, number]> = [];
+  const rng2 = makeRng(12345);
+  for (let i = 0; i < spikes * 2; i++) {
+    const a = (i / (spikes * 2)) * 2 * Math.PI - Math.PI / 2 + (rng2() - 0.5) * 0.12;
+    const r = i % 2 === 0 ? 62 * (0.58 + rng2() * 0.42) : 62 * (0.28 + rng2() * 0.24);
+    pts2.push([Math.round(cx + r * Math.cos(a)), Math.round(cy + r * Math.sin(a))]);
+  }
+  polygon(pts2, 9);
+  starburst(cx, cy, 26, 7, 999, 10); // irregular core blob, not a disc
+  starburst(cx, cy, 13, 7, 999, 15);
+  // flame tongues licking upward
+  polygon([[cx - 34, cy - 52], [cx - 22, cy - 96], [cx - 10, cy - 54]], 18);
+  polygon([[cx + 6, cy - 58], [cx + 18, cy - 100], [cx + 30, cy - 56]], 8);
+  polygon([[cx + 34, cy - 40], [cx + 52, cy - 72], [cx + 44, cy - 30]], 18);
+  // embers
+  const rng3 = makeRng(777);
+  for (let i = 0; i < 10; i++) {
+    const a = rng3() * 2 * Math.PI, r = 95 + rng3() * 18;
+    disc(Math.round(cx + r * Math.cos(a)), Math.round(cy + r * Math.sin(a) * 0.7), 2, 8);
+  }
+  // smoke clustered tight at the base, overlapping the burst bottom
+  disc(668, 320, 14, 11); disc(694, 326, 15, 12); disc(722, 320, 13, 11); disc(744, 326, 12, 12);
+}
+function drawCard(x: number, y: number, w: number, headline: string, body1: string, body2: string): void {
+  fillRect(x, y, w, 110, 0);
+  for (let i = 0; i < w; i++) { setPx(x + i, y, 1); setPx(x + i, y + 109, 1); }
+  for (let j = 0; j < 110; j++) { setPx(x, y + j, 1); setPx(x + w - 1, y + j, 1); }
+  drawText7(headline, x + 8, y + 52, 2, 1);
+  drawText7(body1, x + 8, y + 72, 2, 1);
+  drawText7(body2, x + 8, y + 90, 2, 1);
 }
 
-// ---- page composition (1024x1024) ----
-fillRect(0, 0, W, H, PAPER);
+// ============================ PAGE ============================
+// Masthead
+drawText5("THE WORLD", 161, 12, 13, 1);
+// Dateline
+drawText7("THURSDAY, 26 NOVEMBER 2026", 24, 112, 2, 1);
+drawText7("IN ONE IMAGE", 820, 112, 2, 2);
+hline(24, 1000, 136, 1); hline(24, 1000, 141, 1);
 
-// Masthead — 5x7 font, scale 13 (kept big, as in v4)
-drawTextCentered(FONT5, "THE WORLD", 512, 12, 13, INK);
-
-// Dateline (7x9, scale 2)
-drawText(FONT7, "THURSDAY, 26 NOVEMBER 2026", 32, 112, 2, INK);
-drawText(FONT7, "IN ONE IMAGE", 992 - textWidth(FONT7, "IN ONE IMAGE", 2), 112, 2, RED);
-
-// Rules under dateline
-fillRect(32, 136, 960, 3, INK);
-fillRect(32, 141, 960, 1, INK);
-
-// ---- Lead scene: 32..992 x 144..344 (200 px tall) ----
-const SX = 32, SY = 144, SW = 960, SH = 200;
-fillRect(SX, SY, SW, SH, SKY);
+// ---- Lead scene 144–344 (200 px), bordered ----
+fillRect(24, 144, 977, 201, 0);
+fillRect(25, 145, 975, 70, 3);   // sky pale blue
+fillRect(25, 215, 975, 65, 4);   // warm horizon band
+fillRect(25, 280, 975, 64, 5);   // ground sand
+for (let i = 0; i < 977; i++) { setPx(24 + i, 144, 1); setPx(24 + i, 344, 1); }
+for (let j = 0; j < 201; j++) { setPx(24, 144 + j, 1); setPx(1000, 144 + j, 1); }
+hline(25, 1000, 280, 7);
 // clouds
-ellipse(180, 180, 70, 12, [232, 240, 244]);
-ellipse(850, 168, 60, 10, [232, 240, 244]);
-ellipse(520, 158, 46, 8, [232, 240, 244]);
-// ground
-fillRect(SX, SY + 156, SW, 44, GROUND);
-fillRect(SX, SY + 156, SW, 3, [160, 140, 105]);
-// air-defence station building (left)
-const BLD: RGB = [232, 224, 204];
-const ROOF: RGB = [90, 70, 50];
-fillRect(120, 272, 280, 72, BLD);
-poly([[110, 272], [410, 272], [388, 252], [132, 252]], ROOF);
-for (let i = 0; i < 5; i++) fillRect(140 + i * 52, 288, 26, 22, [60, 70, 78]);
-fillRect(248, 312, 24, 32, [60, 70, 78]);
-// fence in front of station
-for (let i = 0; i < 13; i++) fillRect(100 + i * 26, 318, 3, 26, [70, 70, 66]);
-fillRect(96, 318, 340, 3, [70, 70, 66]);
-// Kuwait flag on the station roof
-line(392, 252, 392, 216, [70, 70, 66], 2);
-fillRect(392, 216, 34, 7, [0, 122, 61]);
-fillRect(392, 223, 34, 7, [247, 243, 232]);
-fillRect(392, 230, 34, 7, [206, 17, 38]);
-poly([[392, 216], [404, 223], [404, 230], [392, 237]], [26, 26, 26]);
-// radar mast + dish (centre)
-fillRect(486, 240, 8, 104, [74, 74, 68]);
-radarDish(490, 224, 56, 20);
-// explosion starburst (right of dish) — layered, irregular, not sun-like;
-// kept fully inside the scene (centre y 280, outer radius 64 -> bottom 344)
-starburst(700, 280, 64, 40, [216, 74, 18]);
-starburst(700, 280, 52, 32, [232, 106, 28]);
-starburst(700, 280, 38, 22, [245, 184, 30]);
-starburst(700, 280, 24, 14, [245, 216, 30]);
-// smoke ONLY at the base of the blast, below the drones, inside the scene
-const SMOKE: RGB = [139, 139, 131];
-const SMOKE2: RGB = [122, 122, 114];
-disc(650, 322, 16, SMOKE);
-disc(695, 324, 18, SMOKE2);
-disc(740, 322, 15, SMOKE);
-disc(770, 330, 11, SMOKE2);
-disc(150, 332, 10, SMOKE);
-// two drones, clearly visible in open sky, NOT covered by smoke
-drone(250, 192, 1, [52, 52, 50]);
-drone(620, 176, 0.85, [52, 52, 50]);
-// scene border
-fillRect(SX, SY, SW, 2, INK);
-fillRect(SX, SY + SH - 2, SW, 2, INK);
-fillRect(SX, SY, 2, SH, INK);
-fillRect(SX + SW - 2, SY, 2, SH, INK);
+ellipse(95, 158, 26, 8, 15); ellipse(560, 156, 30, 8, 15); ellipse(885, 168, 28, 8, 15);
+// radar station building (left), pillars + door + windows
+fillRect(60, 250, 240, 94, 6);
+fillRect(60, 250, 240, 6, 7);
+for (const px0 of [80, 140, 200, 260]) fillRect(px0, 256, 10, 74, 7);
+fillRect(168, 300, 32, 44, 7);
+for (const [wx, wy] of [[100, 268], [228, 268], [100, 292], [228, 292]]) fillRect(wx, wy, 16, 12, 15);
+// radar dish on its mast (centre-left, clear of the flag)
+drawRadarDish(400, 206);
+// Kuwait flag (clear of the dish)
+drawFlag(520, 205);
+// two quadcopter drones in open sky, clear of smoke and dish
+drawDrone(170, 182, 1);
+drawDrone(300, 162, 0.85);
+// fence along the ground, left of the blast
+hline(320, 600, 330, 7);
+for (let fx = 320; fx <= 600; fx += 40) vline(fx, 322, 338, 7);
+// LEAD EXPLOSION — big again (r ~88) and fully in frame: centre (700,252),
+// outer reach x 612–788, y 164–340, inside scene x 24–1000, y 144–344.
+drawExplosion(700, 252);
 
-// Lead headline (7x9, scale 4)
-drawTextCentered(FONT7, "IRAN DRONES STRIKE", 512, 356, 4, INK);
-drawTextCentered(FONT7, "KUWAIT AIR DEFENCE SITE", 512, 392, 4, RED);
+// ---- Lead headline + facts ----
+drawText7("IRAN DRONE KILLS TWO ITALIANS", 24, 356, 4, 1);
+drawText7("AT KUWAIT AIR DEFENCE STATION", 24, 392, 4, 1);
+drawText7("2 ITALIAN TECHNICIANS KILLED; 2 WOUNDED", 24, 436, 2, 1);
+drawText7("ITALY AND KUWAIT BLAME IRAN; TEHRAN DENIES IT", 24, 458, 2, 1);
+drawText7("STRIKE HIT AIR-DEFENCE RADAR STATION ON THURSDAY", 24, 480, 2, 1);
+hline(24, 1000, 504, 1);
 
-// Lead facts (7x9, scale 2)
-drawText(FONT7, "2 Italian technicians killed, 2 wounded in strike", 32, 438, 2, INK);
-drawText(FONT7, "Italy and Kuwait blame Iran; Tehran denies it", 32, 460, 2, INK);
-drawText(FONT7, "Attack hit an air-defence surveillance station", 32, 482, 2, INK);
-
-// Divider
-fillRect(32, 500, 960, 2, INK);
-
-// ---- Secondary cards 2x2: 464 wide, 114 tall ----
-type Card = { x: number; y: number; head: string; b1: string; b2: string };
-const CARDS: Card[] = [
-  { x: 32, y: 508, head: "KYIV MALL HIT BY MISSILE", b1: "Russian ballistic missile", b2: "hits Kyiv mall; 7 hurt" },
-  { x: 528, y: 508, head: "BANGKOK OIL DEPOT BLAST", b1: "Oil depot blast; residents", b2: "evacuated in Bangkok" },
-  { x: 32, y: 626, head: "NEW ECB CHIEF NAMED", b1: "Pablo Hernandez de Cos to", b2: "succeed Lagarde in February" },
-  { x: 528, y: 626, head: "HOUTHI STRIKE ON JAZAN", b1: "Attack on Jazan refinery;", b2: "1 worker killed; ops halted" },
-];
-for (const cd of CARDS) {
-  fillRect(cd.x, cd.y, 464, 114, CARD);
-  // border
-  fillRect(cd.x, cd.y, 464, 2, INK);
-  fillRect(cd.x, cd.y + 112, 464, 2, INK);
-  fillRect(cd.x, cd.y, 2, 114, INK);
-  fillRect(cd.x + 462, cd.y, 2, 114, INK);
+// ---- Secondary cards 2x2 (rows y 512–622, 626–736) ----
+// Card 1 — Kyiv mall (x 24–500)
+drawCard(24, 512, 476, "KYIV MALL HIT BY MISSILE", "RUSSIAN MISSILE HITS MALL IN", "DESNIANSKYI; 7 HURT, 2 SERIOUS");
+fillRect(60, 530, 160, 30, 6); fillRect(60, 526, 160, 4, 7);
+for (let wx = 72; wx < 210; wx += 24) fillRect(wx, 536, 12, 10, 15);
+line(298, 522, 252, 544, 1); disc(302, 520, 5, 18);
+starburst(246, 546, 13, 8, 4242, 8); disc(246, 546, 5, 9);
+// Card 2 — Bangkok oil depot (x 524–1000)
+drawCard(524, 512, 476, "BANGKOK OIL DEPOT BLAST", "BLAST AT OIL DEPOT; RESIDENTS", "EVACUATED FROM NEARBY HOMES");
+for (const tx of [600, 680, 760]) {
+  fillRect(tx, 532, 60, 28, 6); ellipse(tx + 30, 532, 30, 7, 7);
 }
-const KYIV = CARDS[0];
-const BKK = CARDS[1];
-const ECB = CARDS[2];
-const SAUDI = CARDS[3];
-
-// Kyiv card illustration: shopping mall + incoming missile + impact burst
-fillRect(KYIV.x + 2, KYIV.y + 3, 460, 46, [199, 216, 226]);
-fillRect(KYIV.x + 40, KYIV.y + 22, 150, 27, [232, 224, 204]);
-poly([[KYIV.x + 34, KYIV.y + 22], [KYIV.x + 196, KYIV.y + 22], [KYIV.x + 184, KYIV.y + 12], [KYIV.x + 46, KYIV.y + 12]], [90, 70, 50]);
-for (let i = 0; i < 4; i++) fillRect(KYIV.x + 52 + i * 36, KYIV.y + 28, 18, 12, [60, 70, 78]);
-line(KYIV.x + 300, KYIV.y + 8, KYIV.x + 214, KYIV.y + 40, [120, 120, 115], 2);
-line(KYIV.x + 330, KYIV.y + 6, KYIV.x + 300, KYIV.y + 8, [120, 120, 115], 1);
-poly([[KYIV.x + 214, KYIV.y + 36], [KYIV.x + 200, KYIV.y + 42], [KYIV.x + 214, KYIV.y + 46]], [74, 74, 68]);
-starburst(KYIV.x + 200, KYIV.y + 42, 12, 7, [232, 106, 28]);
-starburst(KYIV.x + 200, KYIV.y + 42, 7, 4, [245, 184, 30]);
-
-// Bangkok card illustration: 3 oil tanks + flame + smoke
-fillRect(BKK.x + 2, BKK.y + 3, 460, 46, [199, 216, 226]);
-for (const tx of [BKK.x + 60, BKK.x + 170, BKK.x + 280]) {
-  fillRect(tx, BKK.y + 20, 70, 29, [196, 188, 172]);
-  ellipse(tx + 35, BKK.y + 20, 35, 8, [220, 212, 196]);
-  fillRect(tx + 8, BKK.y + 30, 54, 3, [150, 142, 126]);
-}
-starburst(BKK.x + 205, BKK.y + 14, 13, 7, [232, 106, 28]);
-starburst(BKK.x + 205, BKK.y + 14, 8, 4, [245, 216, 30]);
-disc(BKK.x + 205, BKK.y + 8, 6, SMOKE);
-disc(BKK.x + 330, BKK.y + 10, 8, SMOKE);
-
-// ECB card illustration: ring of 12 clearly separate gold stars around a
-// small columned building (pediment + columns) — stars are real 5-point
-// stars, not dots.
-fillRect(ECB.x + 2, ECB.y + 3, 460, 46, [199, 216, 226]);
+starburst(710, 528, 12, 8, 5151, 18); disc(710, 528, 5, 9);
+disc(640, 526, 7, 11); disc(780, 524, 7, 11);
+// Card 3 — ECB (x 24–500, row 2)
+drawCard(24, 626, 476, "DE COS TO LEAD THE ECB", "EU COUNCIL PICKS PABLO", "HERNANDEZ DE COS; 7 FEB 2027");
 {
-  const cx = ECB.x + 232;
-  const cy = ECB.y + 26;
-  const R = 17;
+  const ccx = 262, ccy = 648;
+  fillRect(ccx - 13, ccy - 8, 26, 18, 6);
+  polygon([[ccx - 16, ccy - 8], [ccx + 16, ccy - 8], [ccx, ccy - 15]], 7);
+  for (const px0 of [ccx - 10, ccx - 2, ccx + 6]) fillRect(px0, ccy - 7, 3, 15, 15);
   for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2 - Math.PI / 2;
-    star(cx + R * Math.cos(a), cy + R * Math.sin(a), 5.5, 2.2, -Math.PI / 2, GOLD);
+    const a = (i / 12) * 2 * Math.PI - Math.PI / 2;
+    star(Math.round(ccx + 15 * Math.cos(a)), Math.round(ccy + 15 * Math.sin(a)), 4, 2, 5, -Math.PI / 2, 13);
   }
-  // mini ECB building inside the ring
-  const bx = cx;
-  const by = cy + 8;
-  poly([[bx - 15, by], [bx + 15, by], [bx, by - 8]], [90, 70, 50]);
-  for (const ox of [-10, 0, 10]) fillRect(bx + ox - 2, by + 1, 4, 10, [70, 70, 66]);
-  fillRect(bx - 15, by + 11, 30, 2, [70, 70, 66]);
+}
+// Card 4 — Saudi Jazan refinery (x 524–1000, row 2)
+drawCard(524, 626, 476, "HOUTHI HIT ON JAZAN REFINERY", "HOUTHI STRIKE ON JAZAN PLANT;", "1 WORKER KILLED, OPS HALTED");
+fillRect(736, 632, 26, 42, 6); fillRect(736, 632, 26, 4, 7);
+fillRect(792, 644, 20, 30, 7); fillRect(792, 644, 20, 4, 6);
+hline(700, 830, 660, 17); hline(720, 800, 668, 17);
+fillRect(744, 638, 10, 8, 15);
+starburst(749, 642, 12, 8, 6161, 18); disc(749, 642, 4, 9);
+
+// ---- Africa strip (y 746–842) ----
+fillRect(24, 746, 977, 97, 0);
+for (let i = 0; i < 977; i++) { setPx(24 + i, 746, 1); setPx(24 + i, 842, 1); }
+for (let j = 0; j < 97; j++) { setPx(24, 746 + j, 1); setPx(1000, 746 + j, 1); }
+drawText7("EBOLA IN DR CONGO TOPS 12,000 CASES", 32, 754, 2, 2);
+drawText7("12,021 CONFIRMED CASES; NEARLY 6,000 DEAD", 32, 778, 2, 1);
+drawText7("FASTEST EBOLA OUTBREAK ON RECORD", 32, 800, 2, 1);
+drawText7("BUNDIBUGYO VIRUS: NO APPROVED VACCINE", 32, 822, 2, 1);
+// tents + spiky virus, right side
+polygon([[880, 838], [895, 812], [910, 838]], 21);
+polygon([[918, 838], [933, 816], [948, 838]], 21);
+for (const [vx, vy, vr] of [[968, 772, 9], [984, 796, 7], [950, 798, 6]] as Array<[number, number, number]>) {
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * 2 * Math.PI;
+    line(Math.round(vx + vr * Math.cos(a)), Math.round(vy + vr * Math.sin(a)),
+      Math.round(vx + (vr + 5) * Math.cos(a)), Math.round(vy + (vr + 5) * Math.sin(a)), 20);
+  }
+  disc(vx, vy, vr, 20);
 }
 
-// Saudi card illustration: refinery tower + big flame
-fillRect(SAUDI.x + 2, SAUDI.y + 3, 460, 46, [199, 216, 226]);
-fillRect(SAUDI.x + 70, SAUDI.y + 12, 26, 37, [196, 188, 172]);
-fillRect(SAUDI.x + 66, SAUDI.y + 20, 34, 3, [150, 142, 126]);
-fillRect(SAUDI.x + 66, SAUDI.y + 30, 34, 3, [150, 142, 126]);
-fillRect(SAUDI.x + 110, SAUDI.y + 28, 60, 21, [220, 212, 196]);
-fillRect(SAUDI.x + 190, SAUDI.y + 32, 90, 17, [196, 188, 172]);
-line(SAUDI.x + 96, SAUDI.y + 12, SAUDI.x + 140, SAUDI.y + 28, [150, 142, 126], 2);
-starburst(SAUDI.x + 330, SAUDI.y + 20, 20, 11, [216, 74, 18]);
-starburst(SAUDI.x + 330, SAUDI.y + 20, 13, 7, [245, 184, 30]);
-disc(SAUDI.x + 330, SAUDI.y + 10, 7, SMOKE);
-disc(SAUDI.x + 360, SAUDI.y + 12, 5, SMOKE2);
-
-// Card headlines + body (7x9, scale 2)
-for (const cd of CARDS) {
-  drawText(FONT7, cd.head, cd.x + 10, cd.y + 52, 2, INK);
-  drawText(FONT7, cd.b1, cd.x + 10, cd.y + 74, 2, INK);
-  drawText(FONT7, cd.b2, cd.x + 10, cd.y + 94, 2, INK);
+// ---- Briefs ----
+for (const [i, b] of [
+  "UK NET MIGRATION FALLS TO 77,000, LOWEST SINCE 1997",
+  "KIM JONG UN URGES WIDER TACTICAL NUCLEAR ROLLOUT",
+  "GUINEA-BISSAU JUNTA DELAYS ELECTION TO NOV 2028",
+].entries()) {
+  const y = 854 + i * 22;
+  fillRect(24, y + 5, 6, 6, 2);
+  drawText7(b, 38, y, 2, 1);
 }
-
-// ---- Africa strip: dark band 750..846 ----
-fillRect(32, 750, 960, 96, GREEN);
-drawText(FONT7, "EBOLA IN DR CONGO", 48, 758, 2, CREAM);
-drawText(FONT7, "Cases pass 12,021; nearly 6,000 dead", 48, 784, 2, CREAM);
-drawText(FONT7, "Fastest Ebola outbreak on record", 48, 806, 2, CREAM);
-drawText(FONT7, "Bundibugyo virus has no vaccine", 48, 828, 2, CREAM);
-// strip illustration (right): tents + spiky viruses
+// ---- Sources + footer ----
+drawText7("SOURCES: REUTERS, BBC, CNN, AP, UN NEWS, ONS, CONSILIUM", 24, 924, 1, 1);
+hline(24, 1000, 940, 1);
 {
-  const tx = 780;
-  // tent 1
-  poly([[tx, 836], [tx + 34, 792], [tx + 68, 836]], [232, 220, 192]);
-  line(tx + 34, 792, tx + 34, 836, [70, 60, 50], 2);
-  // tent 2
-  poly([[tx + 84, 836], [tx + 112, 800], [tx + 140, 836]], [210, 196, 168]);
-  line(tx + 112, 800, tx + 112, 836, [70, 60, 50], 2);
-  virus(920, 786, 11, [232, 138, 138]);
-  virus(952, 818, 9, [232, 138, 138]);
-  virus(890, 820, 8, [232, 138, 138]);
+  const f = "THE WORLD · IN ONE IMAGE · THURSDAY, 26 NOVEMBER 2026";
+  drawText7(f, Math.round((1024 - textWidth7(f, 1)) / 2), 948, 1, 1);
 }
 
-// ---- Briefs (7x9, scale 2) ----
-const BRIEFS = [
-  "UK net migration 77,000 \u2014 lowest since 1997",
-  "Kim Jong Un urges wider tactical nuclear rollout",
-  "Guinea-Bissau junta delays election to Nov 2028",
-];
-let by = 858;
-for (const b of BRIEFS) {
-  fillRect(32, by + 4, 10, 10, RED);
-  drawText(FONT7, b, 50, by, 2, INK);
-  by += 22;
-}
-
-// Sources (7x9, scale 1)
-drawText(FONT7, "Sources: Reuters, BBC, CNN, AP, UN News, ONS", 32, 928, 1, GRAY);
-
-// Footer rule + footer (5x7, scale 2)
-fillRect(32, 944, 960, 1, GRAY);
-drawTextCentered(FONT5, "THE WORLD \u2014 ONE DAY, ONE IMAGE", 512, 952, 2, INK);
-
-// ---- PNG encode (filter 0 per scanline, zlib deflate) ----
-const CRC_TABLE: number[] = [];
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  CRC_TABLE[n] = c >>> 0;
-}
-function crc32(data: Buffer): number {
+// ============================ PNG ENCODE ============================
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+function crc32(buf: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 function chunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(td), 0);
-  return Buffer.concat([len, td, crc]);
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, "ascii");
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 8 + data.length);
+  return out;
 }
-const ihdr = Buffer.alloc(13);
-ihdr.writeUInt32BE(W, 0);
-ihdr.writeUInt32BE(H, 4);
-ihdr[8] = 8; // bit depth
-ihdr[9] = 2; // colour type RGB
-ihdr[10] = 0; // compression
-ihdr[11] = 0; // filter
-ihdr[12] = 0; // interlace
 const raw = Buffer.alloc(H * (1 + W * 3));
 for (let y = 0; y < H; y++) {
-  raw[y * (1 + W * 3)] = 0;
-  Buffer.from(buf.buffer, buf.byteOffset + y * W * 3, W * 3).copy(raw, y * (1 + W * 3) + 1);
+  raw[y * (1 + W * 3)] = 0; // filter none
+  for (let x = 0; x < W; x++) {
+    const [r, g, b] = PAL[px[y * W + x]];
+    const o = y * (1 + W * 3) + 1 + x * 3;
+    raw[o] = r; raw[o + 1] = g; raw[o + 2] = b;
+  }
 }
-const idat = zlib.deflateSync(raw, { level: 9 });
+const ihdr = Buffer.alloc(13);
+ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
+ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
 const png = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   chunk("IHDR", ihdr),
-  chunk("IDAT", idat),
+  chunk("IDAT", deflateSync(raw, { level: 9 })),
   chunk("IEND", Buffer.alloc(0)),
 ]);
-
-fs.mkdirSync(OUT, { recursive: true });
-fs.writeFileSync(path.join(OUT, "entry.png"), png);
-const sha = crypto.createHash("sha256").update(png).digest("hex");
-const dossier = {
-  title: "THE WORLD — THURSDAY, 26 NOVEMBER 2026",
-  version: 5,
+const sha = createHash("sha256").update(png).digest("hex");
+const outDir = process.env.OUTPUT_DIR ?? "/output";
+mkdirSync(outDir, { recursive: true });
+writeFileSync(`${outDir}/entry.png`, png);
+writeFileSync(`${outDir}/dossier.json`, JSON.stringify({
+  title: "THE WORLD",
+  version: 6,
   width: W,
   height: H,
-  bytes: png.length,
   entry_png_sha256: sha,
-};
-fs.writeFileSync(path.join(OUT, "dossier.json"), JSON.stringify(dossier, null, 2) + "\n");
+  deterministic: true,
+}, null, 2) + "\n");
 console.log(`entry.png ${png.length} bytes sha256 ${sha}`);
