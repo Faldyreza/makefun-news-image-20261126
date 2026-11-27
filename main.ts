@@ -1,643 +1,226 @@
-// THE WORLD — Thursday, 26 November 2026
-// A program that draws one newspaper front page summing up the world's news
-// of 26 November 2026. Node 22 stdlib only, no network at run time.
-// Writes /output/entry.png (1024x1024) and /output/dossier.json, byte-identical
-// on every run.
-//
-// Facts (all events of 26 Nov 2026, verified from Reuters / BBC / CNN / ONS /
-// UN News on 27 Nov 2026; see dossier.json for the source list):
-//   LEAD  Iranian drones struck a Kuwaiti air-defence station; two Italian
-//         Rheinmetall technicians killed, two more wounded. Italy and Kuwait
-//         blame Iran; Iran denies it.
-//   KYIV  Russian ballistic missiles hit a Kyiv shopping centre overnight;
-//         seven wounded, two seriously.
-//   JAZAN Houthi strike on Saudi Arabia's Jazan refinery; one worker killed,
-//         operations halted.
-//   ECB   Eurozone leaders picked Pablo Hernandez de Cos to succeed Christine
-//         Lagarde as European Central Bank president.
-//   BRIEFS UK net migration 77,000; Bangkok oil-depot blast; Ebola cases in
-//         DR Congo pass 12,000; Kim Jong Un urges wider tactical nuclear
-//         deployment; Guinea-Bissau junta delays elections to Nov 2028.
+// news-image-20261126 v2 — "THE WORLD", Thursday 26 November 2026.
+// Fresh rewrite for v2: 7x9 bitmap type, deeper lead scene (radar dishes fully
+// visible, larger drones), Kyiv fact restored on three lines, and a fourth
+// secondary story giving Africa main-page presence (DR Congo Ebola).
+// Node 22 stdlib only. No network at run time. Deterministic: two runs write
+// byte-identical /output/entry.png (1024x1024) + /output/dossier.json.
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as crypto from "node:crypto";
+import * as zlib from "node:zlib";
 
-import { mkdirSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
-import { deflateSync } from "node:zlib";
-
+// ---------------------------------------------------------------- canvas
 const W = 1024;
 const H = 1024;
-const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-
-type RGB = [number, number, number];
-
-const PAPER: RGB = [247, 242, 231];
-const INK: RGB = [24, 24, 24];
-const RED: RGB = [164, 30, 34];
-const GREY: RGB = [110, 108, 100];
-const NIGHT_TOP: RGB = [16, 29, 51];
-const NIGHT_MID: RGB = [22, 38, 63];
-const NIGHT_LOW: RGB = [27, 47, 76];
-const MOON: RGB = [232, 228, 210];
-const TOWER: RGB = [12, 21, 38];
-const LIT: RGB = [242, 193, 78];
-const GLOW_OUT: RGB = [124, 45, 18];
-const GLOW_MID: RGB = [194, 65, 12];
-const GLOW_IN: RGB = [245, 158, 11];
-const GLOW_CORE: RGB = [253, 230, 138];
-const SMOKE: RGB = [96, 96, 100];
-const GROUND: RGB = [10, 17, 32];
-const DUSK_TOP: RGB = [58, 63, 74];
-const DUSK_MID: RGB = [107, 90, 74];
-const DUSK_LOW: RGB = [138, 111, 82];
-const SKYLINE: RGB = [28, 28, 34];
-const ECB_BG: RGB = [223, 229, 234];
-const ECB_STONE: RGB = [122, 134, 148];
-const ECB_DARK: RGB = [90, 100, 112];
-const WHITE: RGB = [245, 245, 240];
-
-// ---------------------------------------------------------------- pixel core
-
 const buf = new Uint8Array(W * H * 3);
 
-function fillAll(c: RGB): void {
-  for (let i = 0; i < W * H; i++) {
-    buf[i * 3] = c[0];
-    buf[i * 3 + 1] = c[1];
-    buf[i * 3 + 2] = c[2];
-  }
+type RGB = [number, number, number];
+const PAPER: RGB = [244, 239, 228];
+const INK: RGB = [20, 20, 20];
+const RED: RGB = [176, 32, 32];
+const GREY: RGB = [110, 110, 104];
+const NAVY1: RGB = [12, 26, 48];
+const NAVY2: RGB = [18, 38, 74];
+const NAVY3: RGB = [27, 58, 94];
+const NAVY4: RGB = [36, 72, 110];
+const GOLD: RGB = [216, 194, 122];
+const PALE: RGB = [232, 228, 210];
+
+let clipX0 = 0, clipY0 = 0, clipX1 = W, clipY1 = H;
+function setClip(x: number, y: number, w: number, h: number): void {
+  clipX0 = x; clipY0 = y; clipX1 = x + w; clipY1 = y + h;
 }
+function clearClip(): void { clipX0 = 0; clipY0 = 0; clipX1 = W; clipY1 = H; }
 
-// Optional clip rectangle: scene drawing never leaks outside its box.
-let clip: { x: number; y: number; w: number; h: number } | null = null;
-
-function setPx(x: number, y: number, c: RGB): void {
-  if (clip && (x < clip.x || y < clip.y || x >= clip.x + clip.w || y >= clip.y + clip.h)) return;
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  const i = (y * W + x) * 3;
-  buf[i] = c[0];
-  buf[i + 1] = c[1];
-  buf[i + 2] = c[2];
+function px(x: number, y: number, c: RGB): void {
+  const xi = Math.round(x), yi = Math.round(y);
+  if (xi < clipX0 || xi >= clipX1 || yi < clipY0 || yi >= clipY1) return;
+  const i = (yi * W + xi) * 3;
+  buf[i] = c[0]; buf[i + 1] = c[1]; buf[i + 2] = c[2];
 }
-
-function rect(x: number, y: number, w: number, h: number, c: RGB): void {
-  let x0 = Math.max(0, Math.floor(x));
-  let y0 = Math.max(0, Math.floor(y));
-  let x1 = Math.min(W, Math.ceil(x + w));
-  let y1 = Math.min(H, Math.ceil(y + h));
-  if (clip) {
-    x0 = Math.max(x0, clip.x);
-    y0 = Math.max(y0, clip.y);
-    x1 = Math.min(x1, clip.x + clip.w);
-    y1 = Math.min(y1, clip.y + clip.h);
-  }
+function fillRect(x: number, y: number, w: number, h: number, c: RGB): void {
+  const x0 = Math.max(Math.round(x), clipX0), y0 = Math.max(Math.round(y), clipY0);
+  const x1 = Math.min(Math.round(x + w), clipX1), y1 = Math.min(Math.round(y + h), clipY1);
   for (let yy = y0; yy < y1; yy++) {
-    for (let xx = x0; xx < x1; xx++) {
-      const i = (yy * W + xx) * 3;
-      buf[i] = c[0];
-      buf[i + 1] = c[1];
-      buf[i + 2] = c[2];
-    }
+    let i = (yy * W + x0) * 3;
+    for (let xx = x0; xx < x1; xx++) { buf[i] = c[0]; buf[i + 1] = c[1]; buf[i + 2] = c[2]; i += 3; }
   }
 }
-
-function hline(x: number, y: number, len: number, c: RGB): void {
-  rect(x, y, len, 1, c);
+function hline(x: number, y: number, w: number, c: RGB): void { fillRect(x, y, w, 1, c); }
+function vline(x: number, y: number, h: number, c: RGB): void { fillRect(x, y, 1, h, c); }
+function frame(x: number, y: number, w: number, h: number, t: number, c: RGB): void {
+  fillRect(x, y, w, t, c); fillRect(x, y + h - t, w, t, c);
+  fillRect(x, y, t, h, c); fillRect(x + w - t, y, t, h, c);
 }
-
-function vline(x: number, y: number, len: number, c: RGB): void {
-  rect(x, y, 1, len, c);
-}
-
 function line(x0: number, y0: number, x1: number, y1: number, c: RGB): void {
-  let ax = Math.round(x0);
-  let ay = Math.round(y0);
-  const bx = Math.round(x1);
-  const by = Math.round(y1);
-  const dx = Math.abs(bx - ax);
-  const dy = -Math.abs(by - ay);
-  const sx = ax < bx ? 1 : -1;
-  const sy = ay < by ? 1 : -1;
+  let ax = Math.round(x0), ay = Math.round(y0);
+  const bx = Math.round(x1), by = Math.round(y1);
+  const dx = Math.abs(bx - ax), dy = -Math.abs(by - ay);
+  const sx = ax < bx ? 1 : -1, sy = ay < by ? 1 : -1;
   let err = dx + dy;
   for (;;) {
-    setPx(ax, ay, c);
+    px(ax, ay, c);
     if (ax === bx && ay === by) break;
     const e2 = 2 * err;
-    if (e2 >= dy) {
-      err += dy;
-      ax += sx;
-    }
-    if (e2 <= dx) {
-      err += dx;
-      ay += sy;
-    }
+    if (e2 >= dy) { err += dy; ax += sx; }
+    if (e2 <= dx) { err += dx; ay += sy; }
   }
 }
-
-function circle(cx: number, cy: number, r: number, c: RGB): void {
-  for (let dy = -r; dy <= r; dy++) {
-    const dx = Math.floor(Math.sqrt(r * r - dy * dy));
-    hline(cx - dx, cy + dy, dx * 2 + 1, c);
+function disc(cx: number, cy: number, r: number, c: RGB): void {
+  const rr = Math.round(r);
+  for (let dy = -rr; dy <= rr; dy++) {
+    const dx = Math.floor(Math.sqrt(rr * rr - dy * dy));
+    fillRect(cx - dx, cy + dy, dx * 2 + 1, 1, c);
   }
 }
-
 function ellipse(cx: number, cy: number, rx: number, ry: number, c: RGB): void {
-  for (let dy = -ry; dy <= ry; dy++) {
-    const t = 1 - (dy * dy) / (ry * ry);
+  const rxi = Math.round(rx), ryi = Math.round(ry);
+  for (let dy = -ryi; dy <= ryi; dy++) {
+    const t = 1 - (dy * dy) / (ryi * ryi);
     if (t < 0) continue;
-    const dx = Math.floor(rx * Math.sqrt(t));
-    hline(cx - dx, cy + dy, dx * 2 + 1, c);
+    const dx = Math.floor(rxi * Math.sqrt(t));
+    fillRect(cx - dx, cy + dy, dx * 2 + 1, 1, c);
   }
 }
-
-// Filled triangle via barycentric test inside its bounding box.
-function tri(
-  x0: number, y0: number,
-  x1: number, y1: number,
-  x2: number, y2: number,
-  c: RGB,
-): void {
-  const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
-  const maxX = Math.min(W - 1, Math.ceil(Math.max(x0, x1, x2)));
-  const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
-  const maxY = Math.min(H - 1, Math.ceil(Math.max(y0, y1, y2)));
-  const d = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
-  if (d === 0) return;
-  for (let y = minY; y <= maxY; y++) {
-    for (let x = minX; x <= maxX; x++) {
-      const a = ((y1 - y2) * (x - x2) + (x2 - x1) * (y - y2)) / d;
-      const b = ((y2 - y0) * (x - x2) + (x0 - x2) * (y - y2)) / d;
-      const g = 1 - a - b;
-      if (a >= 0 && b >= 0 && g >= 0) setPx(x, y, c);
-    }
-  }
-}
-
-// Even-odd scanline fill for a simple polygon.
 function poly(pts: Array<[number, number]>, c: RGB): void {
-  let minY = H;
-  let maxY = -1;
-  for (const [, y] of pts) {
-    minY = Math.min(minY, Math.floor(y));
-    maxY = Math.max(maxY, Math.ceil(y));
-  }
-  for (let y = Math.max(0, minY); y <= Math.min(H - 1, maxY); y++) {
+  // Scanline fill of a simple polygon.
+  let minY = Infinity, maxY = -Infinity;
+  for (const [, y] of pts) { minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
+  for (let y = Math.ceil(minY); y <= Math.floor(maxY); y++) {
     const xs: number[] = [];
     for (let i = 0; i < pts.length; i++) {
       const [x0, y0] = pts[i];
       const [x1, y1] = pts[(i + 1) % pts.length];
       if ((y0 <= y && y1 > y) || (y1 <= y && y0 > y)) {
-        xs.push(x0 + ((y - y0) * (x1 - x0)) / (y1 - y0));
+        xs.push(x0 + ((y - y0) / (y1 - y0)) * (x1 - x0));
       }
     }
     xs.sort((a, b) => a - b);
     for (let k = 0; k + 1 < xs.length; k += 2) {
-      const xa = Math.max(0, Math.ceil(xs[k]));
-      const xb = Math.min(W - 1, Math.floor(xs[k + 1]));
-      if (xb >= xa) hline(xa, y, xb - xa + 1, c);
+      fillRect(Math.ceil(xs[k]), y, Math.floor(xs[k + 1]) - Math.ceil(xs[k]) + 1, 1, c);
     }
   }
 }
-
-function mix(a: RGB, b: RGB, t: number): RGB {
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * t),
-    Math.round(a[1] + (b[1] - a[1]) * t),
-    Math.round(a[2] + (b[2] - a[2]) * t),
-  ];
+function tri(x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, c: RGB): void {
+  poly([[x0, y0], [x1, y1], [x2, y2]], c);
 }
 
-// Deterministic PRNG (mulberry32) — fixed seed, no Math.random anywhere.
-function mulberry32(seed: number): () => number {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+// Deterministic pseudo-random (fixed seed) for stars.
+let seed = 20261126;
+function rnd(): number {
+  seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+  return seed / 0x7fffffff;
 }
 
-// ---------------------------------------------------------------- bitmap font
-// 5x7 glyphs, authored for this page. "#" = ink pixel.
-
-const FONT: Record<string, string[]> = {
-  A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
-  B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
-  C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
-  D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
-  E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
-  F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
-  G: ["01110", "10001", "10000", "10111", "10001", "10001", "01111"],
-  H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
-  I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
-  J: ["00111", "00010", "00010", "00010", "00010", "10010", "01100"],
-  K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
-  L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
-  M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
-  N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
-  O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
-  P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
-  Q: ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
-  R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
-  S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
-  T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
-  U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
-  V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
-  W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
-  X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
-  Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
-  Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
-  a: ["00000", "00000", "01110", "00001", "01111", "10001", "01111"],
-  b: ["10000", "10000", "11110", "10001", "10001", "10001", "11110"],
-  c: ["00000", "00000", "01110", "10001", "10000", "10001", "01110"],
-  d: ["00001", "00001", "01111", "10001", "10001", "10001", "01111"],
-  e: ["00000", "00000", "01110", "10001", "11111", "10000", "01110"],
-  f: ["00110", "01001", "01000", "11110", "01000", "01000", "01000"],
-  g: ["00000", "01111", "10001", "10001", "01111", "00001", "01110"],
-  h: ["10000", "10000", "11110", "10001", "10001", "10001", "10001"],
-  i: ["00100", "00000", "01100", "00100", "00100", "00100", "01110"],
-  j: ["00010", "00000", "00110", "00010", "00010", "10010", "01100"],
-  k: ["10000", "10000", "10010", "10100", "11000", "10100", "10010"],
-  l: ["01100", "00100", "00100", "00100", "00100", "00100", "01110"],
-  m: ["00000", "00000", "11010", "10101", "10101", "10101", "10101"],
-  n: ["00000", "00000", "11110", "10001", "10001", "10001", "10001"],
-  o: ["00000", "00000", "01110", "10001", "10001", "10001", "01110"],
-  p: ["00000", "11110", "10001", "10001", "11110", "10000", "10000"],
-  q: ["00000", "01111", "10001", "10001", "01111", "00001", "00001"],
-  r: ["00000", "00000", "10110", "11001", "10000", "10000", "10000"],
-  s: ["00000", "00000", "01111", "10000", "01110", "00001", "11110"],
-  t: ["01000", "01000", "11100", "01000", "01000", "01001", "00110"],
-  u: ["00000", "00000", "10001", "10001", "10001", "10011", "01101"],
-  v: ["00000", "00000", "10001", "10001", "10001", "01010", "00100"],
-  w: ["00000", "00000", "10001", "10101", "10101", "10101", "01010"],
-  x: ["00000", "00000", "10001", "01010", "00100", "01010", "10001"],
-  y: ["00000", "00000", "10001", "10001", "01111", "00001", "01110"],
-  z: ["00000", "00000", "11111", "00010", "00100", "01000", "11111"],
-  "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
-  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
-  "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
-  "3": ["11111", "00010", "00100", "00010", "00001", "10001", "01110"],
-  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
-  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
-  "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
-  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
-  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
-  "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
-  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
-  ",": ["00000", "00000", "00000", "00000", "01100", "00100", "01000"],
-  ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
-  ";": ["00000", "01100", "01100", "00000", "01100", "00100", "01000"],
-  "'": ["00100", "00100", "01000", "00000", "00000", "00000", "00000"],
-  "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
-  "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
-  "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
-  "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
-  ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
-  "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
-  "?": ["01110", "10001", "00001", "00110", "00100", "00000", "00100"],
-  "&": ["01100", "10010", "10100", "01000", "10101", "10010", "01101"],
-  "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
-  "=": ["00000", "00000", "11111", "00000", "11111", "00000", "00000"],
-  " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+// ---------------------------------------------------------------- 7x9 font
+// Every glyph is 9 rows of 7 cells ("1" = ink). Caps, lowercase, digits,
+// punctuation. Designed fresh for v2: taller x-height and open counters so
+// body text stays readable when the page is viewed at ~300 px.
+const GLYPHS: Record<string, string[]> = {
+  A: ["..111..", ".11.11.", "11...11", "11...11", "1111111", "11...11", "11...11", "11...11", "11...11"],
+  B: ["111111.", "11...11", "11...11", "11...11", "111111.", "11...11", "11...11", "11...11", "111111."],
+  C: [".11111.", "11...11", "11.....", "11.....", "11.....", "11.....", "11.....", "11...11", ".11111."],
+  D: ["111110.", "11..11.", "11...11", "11...11", "11...11", "11...11", "11...11", "11..11.", "111110."],
+  E: ["1111111", "11.....", "11.....", "11.....", "111111.", "11.....", "11.....", "11.....", "1111111"],
+  F: ["1111111", "11.....", "11.....", "11.....", "111111.", "11.....", "11.....", "11.....", "11....."],
+  G: [".11111.", "11...11", "11.....", "11.....", "11..111", "11...11", "11...11", "11...11", ".111111"],
+  H: ["11...11", "11...11", "11...11", "11...11", "1111111", "11...11", "11...11", "11...11", "11...11"],
+  I: ["1111111", "...11..", "...11..", "...11..", "...11..", "...11..", "...11..", "...11..", "1111111"],
+  J: ["..11111", ".....11", ".....11", ".....11", ".....11", ".....11", "11...11", "11...11", ".11111."],
+  K: ["11...11", "11..11.", "11.11..", "1111...", "11111..", "11.11..", "11..11.", "11...11", "11...11"],
+  L: ["11.....", "11.....", "11.....", "11.....", "11.....", "11.....", "11.....", "11.....", "1111111"],
+  M: ["11...11", "111.111", "11.1.11", "11.1.11", "11...11", "11...11", "11...11", "11...11", "11...11"],
+  N: ["11...11", "111..11", "1111.11", "11.1111", "11..111", "11...11", "11...11", "11...11", "11...11"],
+  O: [".11111.", "11...11", "11...11", "11...11", "11...11", "11...11", "11...11", "11...11", ".11111."],
+  P: ["111111.", "11...11", "11...11", "11...11", "111111.", "11.....", "11.....", "11.....", "11....."],
+  Q: [".11111.", "11...11", "11...11", "11...11", "11...11", "11...11", "11.1111", "11..111", ".1111.1"],
+  R: ["111111.", "11...11", "11...11", "11...11", "111111.", "1111...", "11.11..", "11..11.", "11...11"],
+  S: [".11111.", "11...11", "11.....", "11.....", ".11111.", ".....11", ".....11", "11...11", ".11111."],
+  T: ["1111111", "...11..", "...11..", "...11..", "...11..", "...11..", "...11..", "...11..", "...11.."],
+  U: ["11...11", "11...11", "11...11", "11...11", "11...11", "11...11", "11...11", "11...11", ".11111."],
+  V: ["11...11", "11...11", "11...11", "11...11", "11...11", "11...11", ".11.11.", ".11.11.", "..111.."],
+  W: ["11...11", "11...11", "11...11", "11...11", "11...11", "11.1.11", "11.1.11", "111.111", "11...11"],
+  X: ["11...11", "11...11", ".11.11.", "..111..", "..111..", ".11.11.", "11...11", "11...11", "11...11"],
+  Y: ["11...11", "11...11", "11...11", ".11.11.", "..111..", "...11..", "...11..", "...11..", "...11.."],
+  Z: ["1111111", ".....11", "....11.", "...11..", "..11...", ".11....", "11.....", "11.....", "1111111"],
+  a: [".......", ".......", ".11111.", ".....11", ".111111", "11...11", "11...11", ".11111.", "......."],
+  b: ["11.....", "11.....", "11.....", "111111.", "11...11", "11...11", "11...11", "11...11", "111111."],
+  c: [".......", ".......", ".11111.", "11...11", "11.....", "11.....", "11...11", ".11111.", "......."],
+  d: [".....11", ".....11", ".....11", ".111111", "11...11", "11...11", "11...11", "11...11", ".111111"],
+  e: [".......", ".......", ".11111.", "11...11", "1111111", "11.....", "11...11", ".11111.", "......."],
+  f: ["...111.", "..11...", "..11...", "1111111", "..11...", "..11...", "..11...", "..11...", "..11..."],
+  g: [".......", ".......", ".111111", "11...11", "11...11", ".111111", ".....11", ".11111.", "11....."],
+  h: ["11.....", "11.....", "11.....", "111111.", "11...11", "11...11", "11...11", "11...11", "11...11"],
+  i: ["..11...", ".......", "..11...", "..11...", "..11...", "..11...", "..11...", "..11...", ".1111.."],
+  j: ["....11.", ".......", "...11..", "...11..", "...11..", "...11..", "...11..", "11.11..", ".111..."],
+  k: ["11.....", "11.....", "11.....", "11..11.", "11.11..", "1111...", "11.11..", "11..11.", "11...11"],
+  l: ["..11...", "..11...", "..11...", "..11...", "..11...", "..11...", "..11...", "..11...", ".1111.."],
+  m: [".......", ".......", ".......", "11.111.", "111.111", "11.1.11", "11...11", "11...11", "11...11"],
+  n: [".......", ".......", ".......", "111111.", "11...11", "11...11", "11...11", "11...11", "11...11"],
+  o: [".......", ".......", ".11111.", "11...11", "11...11", "11...11", "11...11", "11...11", ".11111."],
+  p: [".......", ".......", "111111.", "11...11", "11...11", "111111.", "11.....", "11.....", "11....."],
+  q: [".......", ".......", ".111111", "11...11", "11...11", "11...11", ".111111", ".....11", ".....11"],
+  r: [".......", ".......", ".......", "11.111.", "111..11", "11.....", "11.....", "11.....", "11....."],
+  s: [".......", ".......", ".11111.", "11...11", ".1111..", "....11.", "11...11", ".11111.", "......."],
+  t: ["..11...", "..11...", "1111111", "..11...", "..11...", "..11...", "..11...", "..11...", "...111."],
+  u: [".......", ".......", ".......", "11...11", "11...11", "11...11", "11...11", "11...11", ".111111"],
+  v: [".......", ".......", ".......", "11...11", "11...11", "11...11", ".11.11.", ".11.11.", "..111.."],
+  w: [".......", ".......", ".......", "11...11", "11...11", "11.1.11", "11.1.11", "111.111", "11...11"],
+  x: [".......", ".......", ".......", "11...11", ".11.11.", "..111..", ".11.11.", "11...11", "11...11"],
+  y: [".......", ".......", ".......", "11...11", "11...11", "11...11", ".111111", ".....11", ".11111."],
+  z: [".......", ".......", ".......", "1111111", "....11.", "...11..", "..11...", ".11....", "1111111"],
+  "0": [".11111.", "11...11", "11...11", "11...11", "11...11", "11...11", "11...11", "11...11", ".11111."],
+  "1": ["...11..", "..111..", ".11.11.", "...11..", "...11..", "...11..", "...11..", "...11..", ".111111"],
+  "2": [".11111.", "11...11", ".....11", "....11.", "...11..", "..11...", ".11....", "11.....", "1111111"],
+  "3": [".11111.", "11...11", ".....11", "....11.", "..1111.", ".....11", ".....11", "11...11", ".11111."],
+  "4": ["....11.", "...111.", "..11.11", ".11..11", "1111111", ".....11", ".....11", ".....11", ".....11"],
+  "5": ["1111111", "11.....", "11.....", "111111.", ".....11", ".....11", ".....11", "11...11", ".11111."],
+  "6": [".11111.", "11...11", "11.....", "11.....", "111111.", "11...11", "11...11", "11...11", ".11111."],
+  "7": ["1111111", ".....11", "....11.", "...11..", "..11...", "..11...", "..11...", "..11...", "..11..."],
+  "8": [".11111.", "11...11", "11...11", ".11111.", "11...11", "11...11", "11...11", "11...11", ".11111."],
+  "9": [".11111.", "11...11", "11...11", "11...11", ".111111", ".....11", ".....11", "11...11", ".11111."],
+  " ": [".......", ".......", ".......", ".......", ".......", ".......", ".......", ".......", "......."],
+  ".": [".......", ".......", ".......", ".......", ".......", ".......", ".......", "..11...", "..11..."],
+  ",": [".......", ".......", ".......", ".......", ".......", ".......", "..11...", "..11...", ".11...."],
+  "-": [".......", ".......", ".......", ".......", ".11111.", ".......", ".......", ".......", "......."],
+  "—": [".......", ".......", ".......", ".......", "1111111", ".......", ".......", ".......", "......."],
+  ":": [".......", ".......", "..11...", "..11...", ".......", "..11...", "..11...", ".......", "......."],
+  ";": [".......", ".......", "..11...", "..11...", ".......", "..11...", "..11...", ".11....", "......."],
+  "/": [".....11", ".....11", "....11.", "...11..", "..11...", ".11....", "11.....", "11.....", "......."],
+  "(": ["....11.", "...11..", "..11...", "..11...", "..11...", "..11...", "..11...", "...11..", "....11."],
+  ")": [".11....", "..11...", "...11..", "...11..", "...11..", "...11..", "...11..", "..11...", ".11...."],
+  "&": [".1111..", "11..11.", "11..11.", ".1111..", "11.11..", "11..11.", "11..11.", "11..11.", ".111111"],
+  "!": ["..11...", "..11...", "..11...", "..11...", "..11...", "..11...", ".......", "..11...", "..11..."],
+  "?": [".11111.", "11...11", ".....11", "....11.", "...11..", "...11..", ".......", "...11..", "...11.."],
+  "'": ["..11...", "..11...", "..11...", ".......", ".......", ".......", ".......", ".......", "......."],
+  "•": [".......", ".......", ".......", ".1111..", ".1111..", ".1111..", ".......", ".......", "......."],
 };
+// Guard: every glyph row is exactly 7 cells.
+for (const [ch, rows] of Object.entries(GLYPHS)) {
+  if (rows.length !== 9) throw new Error(`glyph ${ch}: ${rows.length} rows`);
+  for (const r of rows) if (r.length !== 7) throw new Error(`glyph ${ch}: row "${r}"`);
+}
 
 function textWidth(s: string, scale: number): number {
-  if (s.length === 0) return 0;
-  return s.length * 6 * scale - scale;
+  return s.length * 8 * scale - scale;
 }
-
-function drawGlyph(rows: string[], x: number, y: number, scale: number, c: RGB, bold: boolean): void {
-  const px = Math.max(1, Math.round(scale));
-  const off = bold ? Math.max(1, Math.round(scale * 0.18)) : 0;
-  for (let r = 0; r < 7; r++) {
-    for (let col = 0; col < 5; col++) {
-      if (rows[r][col] !== "1") continue;
-      const gx = Math.round(x + col * scale);
-      const gy = Math.round(y + r * scale);
-      rect(gx, gy, px, px, c);
-      if (off > 0) rect(gx + off, gy, px, px, c);
+function drawGlyph(ch: string, x: number, y: number, scale: number, c: RGB): void {
+  const g = GLYPHS[ch] ?? GLYPHS[" "];
+  for (let r = 0; r < 9; r++) {
+    for (let col = 0; col < 7; col++) {
+      if (g[r][col] === "1") fillRect(x + col * scale, y + r * scale, scale, scale, c);
     }
   }
 }
-
-function drawText(
-  s: string,
-  x: number,
-  y: number,
-  scale: number,
-  c: RGB,
-  opts?: { bold?: boolean; align?: "left" | "center" | "right" },
-): void {
-  let sx = x;
-  if (opts?.align === "center") sx = x - textWidth(s, scale) / 2;
-  if (opts?.align === "right") sx = x - textWidth(s, scale);
-  let cx = sx;
-  for (const ch of s) {
-    const g = FONT[ch] ?? FONT["?"] ?? FONT[" "];
-    if (ch !== " ") drawGlyph(g, cx, y, scale, c, opts?.bold ?? false);
-    cx += 6 * scale;
-  }
+function drawText(s: string, x: number, y: number, scale: number, c: RGB): void {
+  let cx = x;
+  for (const ch of s) { drawGlyph(ch, cx, y, scale, c); cx += 8 * scale; }
+}
+function drawTextC(s: string, cx: number, y: number, scale: number, c: RGB): void {
+  drawText(s, Math.round(cx - textWidth(s, scale) / 2), y, scale, c);
 }
 
-// Word-wrap into lines no wider than maxW px at the given scale.
-function wrap(s: string, maxW: number, scale: number): string[] {
-  const words = s.split(" ");
-  const lines: string[] = [];
-  let cur = "";
-  for (const w of words) {
-    const t = cur ? cur + " " + w : w;
-    if (textWidth(t, scale) <= maxW) {
-      cur = t;
-    } else {
-      if (cur) lines.push(cur);
-      cur = w;
-    }
-  }
-  if (cur) lines.push(cur);
-  return lines;
-}
-
-// ---------------------------------------------------------------- scenes
-
-const MX = 30; // page margin
-const CW = W - 2 * MX; // content width = 964
-
-function drawLeadScene(x: number, y: number, w: number, h: number): void {
-  clip = { x, y, w, h };
-  // Night sky in three bands, darker at the top.
-  rect(x, y, w, Math.floor(h * 0.34), NIGHT_TOP);
-  rect(x, y + Math.floor(h * 0.34), w, Math.floor(h * 0.33), NIGHT_MID);
-  rect(x, y + Math.floor(h * 0.67), w, h - Math.floor(h * 0.67), NIGHT_LOW);
-
-  // Stars — fixed seed, fixed positions.
-  const rnd = mulberry32(20261126);
-  for (let i = 0; i < 90; i++) {
-    const sx = x + 8 + Math.floor(rnd() * (w - 16));
-    const sy = y + 6 + Math.floor(rnd() * Math.floor(h * 0.55));
-    const s = rnd() < 0.2 ? 2 : 1;
-    rect(sx, sy, s, s, rnd() < 0.85 ? WHITE : LIT);
-  }
-
-  // Moon with a soft ring.
-  circle(x + w - 130, y + 52, 34, mix(NIGHT_TOP, MOON, 0.25));
-  circle(x + w - 130, y + 52, 26, MOON);
-  circle(x + w - 138, y + 46, 5, mix(MOON, NIGHT_TOP, 0.35));
-  circle(x + w - 122, y + 60, 4, mix(MOON, NIGHT_TOP, 0.3));
-
-  // Kuwait Towers, left side: three slender towers with spheres.
-  const gy = y + h; // ground line
-  const tower = (tx: number, topY: number, r: number): void => {
-    rect(tx - 5, topY + r, 10, gy - 22 - (topY + r), TOWER);
-    circle(tx, topY, r, TOWER);
-    // lit band around the sphere
-    ellipse(tx, topY, r, Math.max(3, Math.floor(r * 0.3)), mix(TOWER, LIT, 0.55));
-    for (let wy = topY + r + 14; wy < gy - 30; wy += 18) {
-      rect(tx - 2, wy, 4, 6, LIT);
-    }
-  };
-  tower(x + 120, y + 96, 30);
-  tower(x + 190, y + 128, 21);
-  tower(x + 250, y + 152, 15);
-
-  // Radar / air-defence station, centre-right: pedestal + tilted dish.
-  const bx = x + 640;
-  const by = gy - 22;
-  rect(bx - 70, by - 18, 140, 18, TOWER);
-  rect(bx - 8, by - 66, 16, 48, TOWER);
-  // dish: tilted ellipse with a rim
-  ellipse(bx + 30, by - 78, 52, 20, [44, 62, 94]);
-  ellipse(bx + 30, by - 78, 44, 14, [60, 84, 122]);
-  line(bx + 8, by - 66, bx + 30, by - 78, [120, 140, 170]);
-  // radar beam sweeping up-left
-  line(bx + 30, by - 78, bx - 90, by - 150, mix(MOON, NIGHT_MID, 0.4));
-  line(bx + 30, by - 78, bx - 60, by - 132, mix(MOON, NIGHT_MID, 0.25));
-  // small antenna mast beside it
-  vline(bx - 92, by - 96, 78, TOWER);
-  circle(bx - 92, by - 98, 4, RED);
-
-  // Drones in the sky: body, arms, rotors, lights.
-  const drone = (dx: number, dy: number, s: number): void => {
-    rect(dx - 7 * s, dy - 3 * s, 14 * s, 6 * s, [8, 12, 22]);
-    line(dx - 11 * s, dy - 7 * s, dx + 11 * s, dy - 7 * s, [8, 12, 22]);
-    line(dx - 11 * s, dy + 7 * s, dx + 11 * s, dy + 7 * s, [8, 12, 22]);
-    hline(dx - 16 * s, dy - 8 * s, 10 * s, [200, 200, 200]);
-    hline(dx + 6 * s, dy - 8 * s, 10 * s, [200, 200, 200]);
-    hline(dx - 16 * s, dy + 8 * s, 10 * s, [200, 200, 200]);
-    hline(dx + 6 * s, dy + 8 * s, 10 * s, [200, 200, 200]);
-    rect(dx - 9 * s, dy - 1 * s, 3 * s, 2 * s, RED);
-    rect(dx + 6 * s, dy - 1 * s, 3 * s, 2 * s, [80, 220, 120]);
-  };
-  drone(x + 420, y + 74, 1);
-  drone(x + 540, y + 46, 1);
-  drone(x + 700, y + 96, 1);
-
-  // Explosion glow at the station base, kept inside the scene.
-  const ex = bx + 60;
-  const ey = by - 34;
-  circle(ex, ey, 48, GLOW_OUT);
-  circle(ex, ey, 32, GLOW_MID);
-  circle(ex, ey, 18, GLOW_IN);
-  circle(ex, ey, 8, GLOW_CORE);
-  // smoke rising from it, clear of the dish
-  ellipse(ex - 70, ey - 66, 26, 14, SMOKE);
-  ellipse(ex - 44, ey - 90, 30, 15, mix(SMOKE, NIGHT_MID, 0.4));
-  ellipse(ex - 8, ey - 112, 22, 12, mix(SMOKE, NIGHT_MID, 0.55));
-
-  // Ground strip + low buildings.
-  rect(x, gy - 22, w, 22, GROUND);
-  rect(x + 320, gy - 44, 60, 22, TOWER);
-  rect(x + 400, gy - 36, 44, 14, TOWER);
-  rect(x + 830, gy - 40, 70, 18, TOWER);
-  for (let wx = x + 326; wx < x + 376; wx += 12) rect(wx, gy - 38, 4, 5, LIT);
-  for (let wx = x + 836; wx < x + 896; wx += 12) rect(wx, gy - 34, 4, 5, LIT);
-
-  // Caption on the ground strip.
-  drawText("KUWAIT CITY - AIR-DEFENCE STATION UNDER ATTACK", x + 14, gy - 18, 2, WHITE);
-  clip = null;
-}
-
-function drawKyivScene(x: number, y: number, w: number, h: number): void {
-  clip = { x, y, w, h };
-  rect(x, y, w, Math.floor(h * 0.4), DUSK_TOP);
-  rect(x, y + Math.floor(h * 0.4), w, Math.floor(h * 0.3), DUSK_MID);
-  rect(x, y + Math.floor(h * 0.7), w, h - Math.floor(h * 0.7), DUSK_LOW);
-  // skyline
-  const gy = y + h;
-  rect(x + 8, gy - 52, 34, 52, SKYLINE);
-  rect(x + 48, gy - 38, 26, 38, SKYLINE);
-  rect(x + 80, gy - 62, 30, 62, SKYLINE);
-  rect(x + 116, gy - 44, 40, 44, SKYLINE);
-  rect(x + 162, gy - 58, 28, 58, SKYLINE);
-  rect(x + 196, gy - 40, 36, 40, SKYLINE);
-  rect(x + 238, gy - 50, 30, 50, SKYLINE);
-  rect(x + 274, gy - 34, 26, 34, SKYLINE);
-  for (let wy = gy - 46; wy < gy - 8; wy += 12) {
-    rect(x + 16, wy, 5, 6, LIT);
-    rect(x + 88, wy, 5, 6, LIT);
-    rect(x + 170, wy, 5, 6, LIT);
-  }
-  // missile streak + smoke plume over the shopping centre (right)
-  line(x + 250, y + 8, x + 232, y + 44, WHITE);
-  line(x + 252, y + 8, x + 234, y + 44, GLOW_IN);
-  circle(x + 230, y + 48, 6, GLOW_IN);
-  ellipse(x + 226, y + 34, 16, 22, mix(SMOKE, DUSK_TOP, 0.3));
-  ellipse(x + 214, y + 12, 12, 16, mix(SMOKE, DUSK_TOP, 0.5));
-  ellipse(x + 240, y + 62, 20, 12, SMOKE);
-  // ground
-  rect(x, gy - 6, w, 6, [16, 16, 20]);
-  clip = null;
-}
-
-function drawJazanScene(x: number, y: number, w: number, h: number): void {
-  clip = { x, y, w, h };
-  rect(x, y, w, h, [26, 34, 51]);
-  const rnd = mulberry32(77);
-  for (let i = 0; i < 22; i++) {
-    rect(x + 6 + Math.floor(rnd() * (w - 12)), y + 4 + Math.floor(rnd() * 30), 1, 1, WHITE);
-  }
-  const gy = y + h;
-  // refinery towers + pipes
-  rect(x + 30, gy - 70, 22, 70, [52, 60, 74]);
-  rect(x + 60, gy - 52, 18, 52, [52, 60, 74]);
-  rect(x + 86, gy - 62, 20, 62, [52, 60, 74]);
-  rect(x + 200, gy - 58, 24, 58, [52, 60, 74]);
-  rect(x + 232, gy - 44, 18, 44, [52, 60, 74]);
-  hline(x + 30, gy - 40, 220, [90, 100, 116]);
-  hline(x + 30, gy - 24, 220, [90, 100, 116]);
-  vline(x + 130, gy - 62, 62, [90, 100, 116]);
-  // flame on the middle tower
-  tri(x + 56, gy - 52, x + 72, gy - 52, x + 64, gy - 84, GLOW_MID);
-  tri(x + 59, gy - 52, x + 69, gy - 52, x + 64, gy - 74, GLOW_IN);
-  tri(x + 61, gy - 52, x + 67, gy - 52, x + 64, gy - 64, GLOW_CORE);
-  // smoke
-  ellipse(x + 64, gy - 92, 18, 10, SMOKE);
-  ellipse(x + 84, gy - 104, 14, 9, mix(SMOKE, [26, 34, 51], 0.4));
-  // ground
-  rect(x, gy - 6, w, 6, [12, 14, 22]);
-  clip = null;
-}
-
-function drawEcbScene(x: number, y: number, w: number, h: number): void {
-  clip = { x, y, w, h };
-  rect(x, y, w, h, ECB_BG);
-  const gy = y + h;
-  // bank building: steps, columns, pediment
-  rect(x + 24, gy - 10, w - 48, 10, ECB_DARK);
-  rect(x + 34, gy - 18, w - 68, 8, ECB_STONE);
-  const colW = 18;
-  const gap = (w - 48 - 4 * colW) / 5;
-  for (let i = 0; i < 4; i++) {
-    const cx = x + 24 + gap + i * (colW + gap);
-    rect(cx, gy - 58, colW, 40, ECB_STONE);
-    rect(cx - 3, gy - 62, colW + 6, 4, ECB_DARK);
-    rect(cx - 3, gy - 18, colW + 6, 4, ECB_DARK);
-  }
-  tri(x + 24, gy - 62, x + w - 24, gy - 62, x + w / 2, gy - 88, ECB_DARK);
-  // euro mark on the pediment: circle + two bars
-  const ex = Math.round(x + w / 2);
-  const ey = Math.round(gy - 76);
-  circle(ex, ey, 9, ECB_BG);
-  for (let a = 0; a < 360; a += 6) {
-    const rad = (a * Math.PI) / 180;
-    const px = Math.round(ex + 8 * Math.cos(rad));
-    const py = Math.round(ey + 8 * Math.sin(rad));
-    if (px > ex + 1) setPx(px, py, ECB_DARK);
-  }
-  hline(ex - 9, ey - 2, 16, ECB_DARK);
-  hline(ex - 9, ey + 2, 16, ECB_DARK);
-  drawText("ECB", x + w / 2, y + 8, 3, ECB_DARK, { bold: true, align: "center" });
-  clip = null;
-}
-
-// ---------------------------------------------------------------- the page
-
-function drawPage(): void {
-  fillAll(PAPER);
-
-  // Page frame.
-  rect(12, 12, W - 24, 2, INK);
-  rect(12, H - 14, W - 24, 2, INK);
-  rect(12, 12, 2, H - 24, INK);
-  rect(W - 14, 12, 2, H - 24, INK);
-
-  // Masthead.
-  drawText("THE WORLD", W / 2, 28, 11, INK, { bold: true, align: "center" });
-  rect(MX, 112, CW, 3, INK);
-  drawText("THURSDAY, 26 NOVEMBER 2026", MX, 122, 3, INK);
-  drawText("IN ONE IMAGE", MX + CW, 122, 3, RED, { bold: true, align: "right" });
-  rect(MX, 150, CW, 1, INK);
-
-  // Lead scene.
-  drawLeadScene(MX, 158, CW, 288);
-
-  // Lead kicker + headline + facts.
-  drawText("KUWAIT", W / 2, 458, 3, RED, { bold: true, align: "center" });
-  drawText("IRANIAN DRONES KILL", W / 2, 486, 6, INK, { bold: true, align: "center" });
-  drawText("TWO ITALIANS IN KUWAIT", W / 2, 534, 6, INK, { bold: true, align: "center" });
-  drawText("Rheinmetall technicians die at air-defence station", W / 2, 590, 3, INK, { align: "center" });
-  drawText("Italy and Kuwait blame Iran; Tehran denies it", W / 2, 616, 3, INK, { align: "center" });
-  drawText("Two more wounded by falling debris", W / 2, 642, 3, INK, { align: "center" });
-  rect(MX, 674, CW, 2, INK);
-
-  // Secondary stories: three columns.
-  const colW = 308;
-  const colGap = (CW - 3 * colW) / 2; // 20
-  const cols = [
-    {
-      kicker: "UKRAINE",
-      scene: drawKyivScene,
-      h1: "MISSILES HIT KYIV",
-      h2: "SHOPPING CENTRE",
-      fact: "Seven wounded in overnight strike",
-    },
-    {
-      kicker: "SAUDI ARABIA",
-      scene: drawJazanScene,
-      h1: "HOUTHI STRIKE HITS",
-      h2: "JAZAN REFINERY",
-      fact: "One worker killed; operations halted",
-    },
-    {
-      kicker: "EUROPE",
-      scene: drawEcbScene,
-      h1: "DE COS TO LEAD ECB",
-      h2: "SUCCEEDS LAGARDE",
-      fact: "Spaniard to succeed Lagarde in February",
-    },
-  ];
-  cols.forEach((c, i) => {
-    const cx = MX + i * (colW + colGap);
-    drawText(c.kicker, cx, 686, 2, RED, { bold: true });
-    c.scene(cx, 704, colW, 92);
-    drawText(c.h1, cx, 802, 2.5, INK, { bold: true });
-    drawText(c.h2, cx, 828, 2.5, INK, { bold: true });
-    const lines = wrap(c.fact, colW, 2).slice(0, 2);
-    lines.forEach((ln, li) => {
-      drawText(ln, cx, 856 + li * 18, 2, INK);
-    });
-  });
-  rect(MX, 894, CW, 1, INK);
-
-  // Footer briefs.
-  const briefs: Array<{ tag: string; text: string; dot: RGB }> = [
-    { tag: "UK", text: "Net migration falls to 77,000, lowest since 1997", dot: [31, 78, 121] },
-    { tag: "THAILAND", text: "Blast at Bangkok oil depot; residents evacuated", dot: [194, 65, 12] },
-    { tag: "HEALTH", text: "Ebola cases in DR Congo pass 12,000", dot: [46, 125, 50] },
-    { tag: "NORTH KOREA", text: "Kim urges wider tactical nuclear deployment", dot: RED },
-    { tag: "GUINEA-BISSAU", text: "Junta delays elections until November 2028", dot: [91, 58, 140] },
-  ];
-  briefs.forEach((b, i) => {
-    const by = 902 + i * 17;
-    rect(MX, by + 3, 8, 8, b.dot);
-    drawText(b.tag + " - " + b.text, MX + 16, by, 2, INK, { bold: false });
-  });
-
-  rect(MX, 990, CW, 1, INK);
-  drawText("Sources: Reuters / BBC / CNN / ONS / UN News", W / 2, 996, 2, GREY, { align: "center" });
-}
-
-// ---------------------------------------------------------------- PNG output
-
+// ---------------------------------------------------------------- PNG encode
 const CRC_TABLE: Uint32Array = (() => {
   const t = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -647,92 +230,343 @@ const CRC_TABLE: Uint32Array = (() => {
   }
   return t;
 })();
-
-function crc32(data: Uint8Array): number {
+function crc32(b: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < data.length; i++) {
-    c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
-  }
+  for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
-
-function pngChunk(type: string, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(12 + data.length);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, data.length);
-  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
-  out.set(data, 8);
-  dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+function pngChunk(type: string, data: Buffer): Buffer {
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, "ascii");
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 8 + data.length);
   return out;
 }
-
-function encodePNG(): Uint8Array {
-  const raw = new Uint8Array(H * (1 + W * 3));
+function encodePNG(): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
+  ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const raw = Buffer.alloc(H * (1 + W * 3));
   for (let y = 0; y < H; y++) {
     raw[y * (1 + W * 3)] = 0;
-    raw.set(buf.subarray(y * W * 3, (y + 1) * W * 3), y * (1 + W * 3) + 1);
+    Buffer.from(buf.buffer, y * W * 3, W * 3).copy(raw, y * (1 + W * 3) + 1);
   }
-  const idat = deflateSync(raw, { level: 9 });
-  const ihdr = new Uint8Array(13);
-  const dv = new DataView(ihdr.buffer);
-  dv.setUint32(0, W);
-  dv.setUint32(4, H);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // colour type RGB
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-  const parts = [sig, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", new Uint8Array(0))];
-  const total = parts.reduce((n, p) => n + p.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.length;
-  }
-  return out;
+  const idat = zlib.deflateSync(raw, { level: 9 });
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
-// ---------------------------------------------------------------- run
+// ---------------------------------------------------------------- scenes
+function drawLeadScene(x0: number, y0: number, w: number, h: number): void {
+  setClip(x0, y0, w, h);
+  // Night sky in four horizontal bands, darker at the top.
+  fillRect(x0, y0, w, h * 0.28, NAVY1);
+  fillRect(x0, y0 + h * 0.28, w, h * 0.26, NAVY2);
+  fillRect(x0, y0 + h * 0.54, w, h * 0.26, NAVY3);
+  fillRect(x0, y0 + h * 0.80, w, h * 0.20, NAVY4);
+  // Stars (fixed seed).
+  for (let i = 0; i < 90; i++) {
+    const sx = x0 + Math.floor(rnd() * w);
+    const sy = y0 + Math.floor(rnd() * h * 0.62);
+    const s = rnd() > 0.85 ? 2 : 1;
+    fillRect(sx, sy, s, s, rnd() > 0.5 ? PALE : GOLD);
+  }
+  // Moon, top right.
+  disc(x0 + w - 78, y0 + 46, 34, PALE);
+  disc(x0 + w - 88, y0 + 38, 7, [200, 196, 178]);
+  disc(x0 + w - 66, y0 + 56, 5, [200, 196, 178]);
+  // Three radar dishes, fully visible on tall masts (left third).
+  const masts: Array<[number, number, number]> = [
+    [96, 268, 52], [196, 288, 44], [286, 306, 36],
+  ];
+  for (const [mx, dy, dr] of masts) {
+    // Mast with lit panel dots.
+    fillRect(mx - 4, dy, 8, y0 + h - dy, INK);
+    for (let yy = dy + 14; yy < y0 + h - 8; yy += 16) fillRect(mx - 2, yy, 4, 4, GOLD);
+    // Dish bowl: pale gold ellipse, dark rim, lattice spokes.
+    ellipse(mx, dy - 6, dr, Math.round(dr * 0.55), GOLD);
+    ellipse(mx, dy - 10, Math.round(dr * 0.82), Math.round(dr * 0.42), [238, 222, 168]);
+    line(mx - dr + 6, dy - 6, mx + dr - 6, dy - 6, [120, 104, 60]);
+    line(mx, dy - dr * 0.55 - 4, mx, dy + 2, [120, 104, 60]);
+    disc(mx, dy - dr * 0.55 - 2, 3, RED);
+  }
+  // Two large quad-rotor drones, mid-sky (kept fully inside the scene band).
+  for (const [dx, dy] of [[520, 196], [700, 198]] as const) {
+    // Rotor discs.
+    ellipse(dx - 34, dy - 16, 26, 6, [154, 167, 184]);
+    ellipse(dx + 34, dy - 16, 26, 6, [154, 167, 184]);
+    line(dx - 34, dy - 16, dx - 10, dy - 6, [90, 100, 114]);
+    line(dx + 34, dy - 16, dx + 10, dy - 6, [90, 100, 114]);
+    // Body + lights.
+    fillRect(dx - 26, dy - 8, 52, 16, [52, 58, 66]);
+    disc(dx - 20, dy, 4, [255, 60, 60]);
+    disc(dx + 20, dy, 4, [80, 255, 120]);
+    // Hanging payload line.
+    line(dx, dy + 8, dx, dy + 22, [154, 167, 184]);
+    disc(dx, dy + 24, 4, [232, 106, 31]);
+  }
+  // Explosion over the facility (right-centre): layered discs + debris.
+  const ex = x0 + w - 190, ey = y0 + h - 62;
+  disc(ex, ey, 56, [194, 46, 31]);
+  disc(ex, ey, 40, [232, 106, 31]);
+  disc(ex, ey, 25, [242, 183, 5]);
+  disc(ex, ey, 12, [253, 230, 138]);
+  for (let a = 0; a < 8; a++) {
+    const ang = (a * Math.PI) / 4 + 0.35;
+    line(ex + Math.cos(ang) * 58, ey + Math.sin(ang) * 58,
+      ex + Math.cos(ang) * 84, ey + Math.sin(ang) * 84, [242, 183, 5]);
+  }
+  // Smoke puffs drifting left of the blast.
+  ellipse(ex - 92, ey - 52, 34, 16, [107, 114, 128]);
+  ellipse(ex - 58, ey - 70, 28, 14, [138, 148, 166]);
+  ellipse(ex - 128, ey - 30, 24, 12, [90, 98, 112]);
+  // Ground: skyline silhouette with lit windows.
+  fillRect(x0, y0 + h - 26, w, 26, [8, 12, 22]);
+  const skyline: Array<[number, number, number]> = [
+    [330, 22, 26], [380, 30, 18], [430, 18, 34], [500, 26, 22], [560, 20, 30], [900, 24, 24], [940, 18, 20],
+  ];
+  for (const [bx, bh, bw] of skyline) {
+    fillRect(x0 + bx, y0 + h - 26 - bh, bw, bh, [14, 20, 34]);
+    for (let wy = y0 + h - 26 - bh + 5; wy < y0 + h - 30; wy += 9) {
+      for (let wx = x0 + bx + 4; wx < x0 + bx + bw - 3; wx += 8) {
+        if (((wx * 7 + wy * 13) % 5) < 3) fillRect(wx, wy, 2, 3, GOLD);
+      }
+    }
+  }
+  clearClip();
+}
 
+function drawUkraineScene(x: number, y: number, w: number, h: number): void {
+  setClip(x, y, w, h);
+  fillRect(x, y, w, h, [16, 22, 38]);
+  for (let i = 0; i < 18; i++) fillRect(x + Math.floor(rnd() * w), y + Math.floor(rnd() * h * 0.4), 1, 1, PALE);
+  // Missile streak.
+  line(x + 40, y + 12, x + 150, y + 52, [240, 240, 230]);
+  line(x + 44, y + 16, x + 150, y + 52, [200, 120, 60]);
+  // City blocks with lit windows.
+  const blocks: Array<[number, number, number]> = [[0, 44, 52], [58, 58, 44], [108, 38, 56], [170, 52, 48], [224, 62, 52], [282, 46, 38]];
+  for (const [bx, bh, bw] of blocks) {
+    fillRect(x + bx, y + h - bh, bw, bh, [8, 12, 22]);
+    for (let wy = y + h - bh + 5; wy < y + h - 6; wy += 9) {
+      for (let wx = x + bx + 4; wx < x + bx + bw - 3; wx += 8) {
+        if (((wx * 3 + wy * 7) % 4) < 2) fillRect(wx, wy, 2, 3, GOLD);
+      }
+    }
+  }
+  // Fire glow on the struck block + smoke.
+  disc(x + 130, y + h - 40, 16, [232, 106, 31]);
+  disc(x + 130, y + h - 40, 8, [242, 183, 5]);
+  ellipse(x + 150, y + 18, 22, 10, [107, 114, 128]);
+  ellipse(x + 176, y + 10, 16, 8, [138, 148, 166]);
+  clearClip();
+}
+
+function drawSaudiScene(x: number, y: number, w: number, h: number): void {
+  setClip(x, y, w, h);
+  fillRect(x, y, w, h, [14, 18, 32]);
+  for (let i = 0; i < 16; i++) fillRect(x + Math.floor(rnd() * w), y + Math.floor(rnd() * h * 0.4), 1, 1, PALE);
+  // Refinery towers and pipes.
+  fillRect(x + 30, y + 26, 16, h - 26, [40, 46, 56]);
+  fillRect(x + 60, y + 40, 12, h - 40, [40, 46, 56]);
+  fillRect(x + 190, y + 30, 18, h - 30, [40, 46, 56]);
+  fillRect(x + 230, y + 48, 12, h - 48, [40, 46, 56]);
+  fillRect(x + 90, y + 58, 120, 6, [40, 46, 56]);
+  fillRect(x + 110, y + 70, 90, 6, [40, 46, 56]);
+  // Flare stack flame.
+  tri(x + 148, y + 58, x + 138, y + 26, x + 158, y + 26, [232, 106, 31]);
+  tri(x + 148, y + 58, x + 142, y + 36, x + 154, y + 36, [242, 183, 5]);
+  disc(x + 148, y + 22, 5, [253, 230, 138]);
+  // Ground glow.
+  fillRect(x, y + h - 8, w, 8, [30, 22, 18]);
+  clearClip();
+}
+
+function drawEuropeScene(x: number, y: number, w: number, h: number): void {
+  setClip(x, y, w, h);
+  fillRect(x, y, w, h, [220, 230, 242]);
+  // Classical bank front: pediment, columns, steps.
+  tri(x + 40, y + 34, x + w - 40, y + 34, x + w / 2, y + 8, [90, 104, 128]);
+  disc(x + w / 2, y + 26, 7, [30, 60, 120]);
+  fillRect(x + 40, y + 34, w - 80, 4, [70, 84, 108]);
+  for (const cx of [70, 130, 190, 250]) {
+    fillRect(x + cx, y + 38, 12, h - 56, [120, 132, 152]);
+    fillRect(x + cx - 3, y + 38, 18, 4, [90, 104, 128]);
+  }
+  fillRect(x + 30, y + h - 18, w - 60, 4, [90, 104, 128]);
+  fillRect(x + 20, y + h - 10, w - 40, 4, [70, 84, 108]);
+  // Door.
+  fillRect(x + w / 2 - 14, y + h - 46, 28, 28, [40, 56, 84]);
+  clearClip();
+}
+
+function drawAfricaScene(x: number, y: number, w: number, h: number): void {
+  setClip(x, y, w, h);
+  fillRect(x, y, w, h, [18, 53, 36]);
+  // Clinic tent + red cross.
+  tri(x + 18, y + h - 10, x + 62, y + h - 10, x + 40, y + 12, [236, 232, 220]);
+  fillRect(x + 34, y + 26, 12, 4, RED);
+  fillRect(x + 38, y + 22, 4, 12, RED);
+  // Virus dots with spikes.
+  for (const [vx, vy, vr] of [[112, 22, 9], [132, 42, 7], [104, 46, 6]] as const) {
+    disc(x + vx, y + vy, vr, [194, 46, 31]);
+    for (let a = 0; a < 6; a++) {
+      const ang = (a * Math.PI) / 3;
+      line(x + vx + Math.cos(ang) * vr, y + vy + Math.sin(ang) * vr,
+        x + vx + Math.cos(ang) * (vr + 5), y + vy + Math.sin(ang) * (vr + 5), [232, 106, 31]);
+    }
+  }
+  clearClip();
+}
+
+// ---------------------------------------------------------------- page build
+function build(): void {
+  fillRect(0, 0, W, H, PAPER);
+  frame(5, 5, W - 10, H - 10, 5, INK);
+  frame(16, 16, W - 32, H - 32, 1, INK);
+
+  // Masthead.
+  drawTextC("THE WORLD", W / 2, 26, 10, INK);
+  // Dateline.
+  drawText("THURSDAY, 26 NOVEMBER 2026", 24, 124, 2, INK);
+  const right = "IN ONE IMAGE";
+  drawText(right, 1000 - textWidth(right, 2), 124, 2, RED);
+  fillRect(24, 148, 976, 2, INK);
+
+  // Lead scene + caption strip overlaid on its foot.
+  drawLeadScene(24, 156, 976, 224);
+  fillRect(24, 352, 976, 28, INK);
+  drawTextC("KUWAIT CITY — AIR-DEFENCE STATION UNDER ATTACK", W / 2, 359, 2, PAPER);
+
+  // Headline block.
+  drawTextC("KUWAIT", W / 2, 388, 3, RED);
+  drawTextC("IRANIAN DRONES KILL", W / 2, 422, 5, INK);
+  drawTextC("TWO ITALIANS IN KUWAIT", W / 2, 474, 5, INK);
+  drawTextC("Rheinmetall technicians die at air-defence station", W / 2, 528, 2, INK);
+  drawTextC("Italy and Kuwait blame Iran; Tehran denies it", W / 2, 547, 2, INK);
+  drawTextC("Two more wounded by falling debris", W / 2, 566, 2, INK);
+  fillRect(24, 592, 976, 2, INK);
+
+  // Secondary stories: three columns.
+  const cols: Array<{ x: number; label: string; scene: (x: number, y: number, w: number, h: number) => void; head: [string, string]; facts: string[] }> = [
+    {
+      x: 24, label: "UKRAINE", scene: drawUkraineScene,
+      head: ["MISSILES HIT KYIV", "SHOPPING CENTRE"],
+      facts: ["Seven wounded in", "overnight strike;", "two in serious", "condition"],
+    },
+    {
+      x: 352, label: "SAUDI ARABIA", scene: drawSaudiScene,
+      head: ["HOUTHI STRIKE HITS", "JAZAN REFINERY"],
+      facts: ["One worker killed;", "operations halted"],
+    },
+    {
+      x: 680, label: "EUROPE", scene: drawEuropeScene,
+      head: ["DE COS TO LEAD ECB", "SUCCEEDS LAGARDE"],
+      facts: ["Spaniard to succeed", "Lagarde in February"],
+    },
+  ];
+  for (const col of cols) {
+    drawText(col.label, col.x, 600, 2, RED);
+    col.scene(col.x, 624, 320, 92);
+    drawText(col.head[0], col.x, 722, 2, INK);
+    drawText(col.head[1], col.x, 741, 2, INK);
+    let fy = 766;
+    for (const f of col.facts) { drawText(f, col.x, fy, 2, INK); fy += 19; }
+  }
+  fillRect(24, 850, 976, 2, INK);
+
+  // Africa strip: Ebola promoted from brief to a fourth secondary.
+  drawAfricaScene(24, 858, 150, 60);
+  drawText("AFRICA", 190, 860, 2, RED);
+  drawText("EBOLA CASES PASS 12,000", 190, 880, 2, INK);
+  drawText("Fastest-growing outbreak; nearly 6,000 dead", 190, 900, 2, INK);
+
+  // Briefs.
+  const briefs: Array<[RGB, string]> = [
+    [[30, 60, 120], "UK — Net migration falls to 77,000, lowest since 1997"],
+    [[200, 120, 20], "THAILAND — Blast at Bangkok oil depot; residents evacuated"],
+    [[30, 120, 60], "NORTH KOREA — Kim urges wider tactical nuclear deployment"],
+    [[120, 40, 160], "GUINEA-BISSAU — Junta delays elections until November 2028"],
+  ];
+  let by = 922;
+  for (const [dot, t] of briefs) {
+    fillRect(24, by + 4, 9, 9, dot);
+    drawText(t, 40, by, 2, INK);
+    by += 17;
+  }
+  drawText("Sources: Reuters / BBC / CNN / ONS / UN News / AP", 24, 994, 2, GREY);
+}
+
+// ---------------------------------------------------------------- main
 function main(): void {
-  drawPage();
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  fs.mkdirSync(outDir, { recursive: true });
+  build();
   const png = encodePNG();
-  const sha = createHash("sha256").update(png).digest("hex");
-  mkdirSync(OUT, { recursive: true });
-  writeFileSync(`${OUT}/entry.png`, png);
+  fs.writeFileSync(path.join(outDir, "entry.png"), png);
+  const sha = crypto.createHash("sha256").update(png).digest("hex");
   const dossier = {
-    title: "THE WORLD - Thursday, 26 November 2026",
+    title: "THE WORLD — Thursday, 26 November 2026",
     date: "2026-11-26",
-    width: W,
-    height: H,
-    entry_png_sha256: sha,
-    entry_png_bytes: png.length,
-    lead: "Iranian drones struck a Kuwaiti air-defence station; two Italian Rheinmetall technicians killed, two more wounded. Italy and Kuwait blame Iran; Iran denies involvement.",
+    version: 2,
     stories: [
-      "UKRAINE: Russian ballistic missiles hit a Kyiv shopping centre overnight; seven wounded, two seriously.",
-      "SAUDI ARABIA: Houthi strike on the Jazan refinery; one worker killed, operations halted.",
-      "EUROPE: Eurozone leaders picked Pablo Hernandez de Cos to succeed Christine Lagarde as ECB president.",
+      {
+        label: "KUWAIT",
+        headline: "IRANIAN DRONES KILL TWO ITALIANS IN KUWAIT",
+        facts: [
+          "Two Rheinmetall Italia technicians killed at an air-defence surveillance station",
+          "Italy and Kuwait blame Iran; Tehran denies the attack",
+          "Two more wounded by falling debris",
+        ],
+        sources: ["Reuters", "BBC", "CNN"],
+      },
+      {
+        label: "UKRAINE",
+        headline: "MISSILES HIT KYIV SHOPPING CENTRE",
+        facts: [
+          "Seven wounded, two in serious condition",
+          "Russian ballistic missiles hit a shopping centre and two buildings in Desnianskyi district",
+        ],
+        sources: ["Reuters"],
+      },
+      {
+        label: "SAUDI ARABIA",
+        headline: "HOUTHI STRIKE HITS JAZAN REFINERY",
+        facts: ["One worker killed", "Operations halted"],
+        sources: ["26 Nov multi-outlet brief"],
+      },
+      {
+        label: "EUROPE",
+        headline: "DE COS TO LEAD ECB, SUCCEEDS LAGARDE",
+        facts: [
+          "European Council put forward Pablo Hernandez de Cos as next ECB president",
+          "He succeeds Christine Lagarde on 7 February 2027",
+        ],
+        sources: ["Reuters", "European Council"],
+      },
+      {
+        label: "AFRICA",
+        headline: "EBOLA CASES PASS 12,000",
+        facts: [
+          "12,021 confirmed cases, nearly 6,000 dead",
+          "Fastest-growing Ebola outbreak in history; fighting blocks response",
+        ],
+        sources: ["UN News", "AP"],
+      },
     ],
     briefs: [
-      "UK: Net migration falls to 77,000 in the year to June 2026, lowest since 1997 outside the pandemic.",
-      "THAILAND: Blast at a Bangkok oil depot; residents evacuated.",
-      "HEALTH: Confirmed Ebola cases in DR Congo pass 12,000.",
-      "NORTH KOREA: Kim Jong Un urges wider deployment of tactical nuclear weapons.",
-      "GUINEA-BISSAU: Military junta delays elections until November 2028.",
+      "UK — Net migration falls to 77,000, lowest since 1997",
+      "THAILAND — Blast at Bangkok oil depot; residents evacuated",
+      "NORTH KOREA — Kim urges wider tactical nuclear deployment",
+      "GUINEA-BISSAU — Junta delays elections until November 2028",
     ],
-    sources: [
-      "Reuters, 26 Nov 2026 - Two Italians killed in Iranian drone attack in Kuwait, Italy says",
-      "BBC, 26 Nov 2026 - Two Italians killed in strike in Kuwait, as Iran denies responsibility",
-      "CNN, 26 Nov 2026 - Italians killed in Iranian attack in Kuwait",
-      "Reuters, 26 Nov 2026 - Russian ballistic missile strike on Kyiv shopping centre, seven wounded",
-      "ONS, 26 Nov 2026 - UK net migration 77,000, year to June 2026",
-      "UN News Today, 26 Nov 2026 - Ebola in DR Congo passes 12,000 confirmed cases",
-    ],
-    deterministic: true,
+    sources: ["Reuters", "BBC", "CNN", "ONS", "UN News", "AP"],
+    entry_png_sha256: sha,
   };
-  writeFileSync(`${OUT}/dossier.json`, JSON.stringify(dossier, null, 2) + "\n");
+  fs.writeFileSync(path.join(outDir, "dossier.json"), JSON.stringify(dossier, null, 2) + "\n");
+  console.log(`entry.png ${png.length} bytes sha256 ${sha}`);
 }
 
 main();
